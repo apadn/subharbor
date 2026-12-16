@@ -35,7 +35,7 @@
    已有离线镜像包时无需构建，直接导入后启动：
 
    ```bash
-   docker load -i subharbor-1.1.2-linux-amd64.tar
+   docker load -i subharbor-1.1.3-linux-amd64.tar
    docker compose up -d --no-build
    ```
 4. 打开 `http://NAS_IP:8080`，首次访问先注册管理员账号并登录；在「引擎」页下载 Whisper 模型（`small` 约 460 MB），然后到「媒体库」点「立即扫描」。
@@ -200,7 +200,7 @@ python -m venv .venv
 
 ## 验证范围与已知限制
 
-- 镜像 `ghcr.io/apadn/subharbor:1.1.2`（同 `:latest`，1.36 GB）在 Windows Docker Desktop（WSL2，linux/amd64）上构建并启动验证：健康检查通过、非 root（默认 UID/GID 10001，`PUID` / `PGID` 可覆盖）、内置 ffmpeg 7.1.6、`faster-whisper 1.2.1` / `ctranslate2 4.9.3` 可导入、静态页面与扫描/设置/仪表盘接口正常；登录验证（未登录 401、注册管理员、退出后 401、错误密码 401）与 Ollama / llama.cpp 模型检测接口（本地模拟服务）通过；手动放置到 `/data/models/whisper/faster-whisper-small` 的真实 faster-whisper-small 权重无需环境变量即可识别并加载（int8，约 3.9 秒）；离线包为 `dist/subharbor-1.1.2-linux-amd64.tar`（328 MB）。
+- 镜像 `ghcr.io/apadn/subharbor:1.1.3`（同 `:latest`，1.36 GB）在 Windows Docker Desktop（WSL2，linux/amd64）上构建并启动验证：健康检查通过、非 root（默认 UID/GID 10001，`PUID` / `PGID` 可覆盖）、内置 ffmpeg 7.1.6、`faster-whisper 1.2.1` / `av 18.1.1` / `ctranslate2 4.9.3` 可导入、静态页面与扫描/设置/仪表盘接口正常；登录验证（未登录 401、注册管理员、退出后 401、错误密码 401）与 Ollama / llama.cpp 模型检测接口（本地模拟服务）通过；手动放置到 `/data/models/whisper/faster-whisper-small` 的真实 faster-whisper-small 权重无需环境变量即可识别并加载（int8，约 3.9 秒），并对 wav 完成 `decode_audio` 与 `transcribe`（VAD 开/关）验证；离线包为 `dist/subharbor-1.1.3-linux-amd64.tar`（328 MB）。
 - 未在真实 Ollama / llama.cpp 上跑完整端到端翻译：翻译请求、状态探测与界面联调使用本地模拟 Ollama HTTP 服务验证；Whisper 已用真实 faster-whisper-small 权重验证离线加载，未跑完整音频转写流水线。
 - 镜像面向 `linux/amd64`，未在 ARM64 NAS 上验证。
 - 仅支持 CPU 推理，不启用 CUDA / OpenVINO。

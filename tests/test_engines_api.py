@@ -380,3 +380,15 @@ def test_static_frontend_served(client):
     js = client.get("/static/app.js")
     assert js.status_code == 200
     assert "renderView" in js.text
+
+
+def test_requirements_pin_av_below_19():
+    from pathlib import Path
+
+    lines = [
+        line.strip().replace(" ", "")
+        for line in (Path(__file__).resolve().parents[1] / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    ]
+    assert "faster-whisper==1.2.1" in lines
+    # faster-whisper 1.2.1 会传 metadata_errors，PyAV 19 已移除该参数
+    assert any(line.startswith("av") and "<19" in line for line in lines)
