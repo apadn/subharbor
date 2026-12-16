@@ -35,7 +35,7 @@
    已有离线镜像包时无需构建，直接导入后启动：
 
    ```bash
-   docker load -i subharbor-1.0.0-linux-amd64.tar
+   docker load -i subharbor-1.1.0-linux-amd64.tar
    docker compose up -d --no-build
    ```
 4. 打开 `http://NAS_IP:8080`，首次访问先注册管理员账号并登录；在「引擎」页下载 Whisper 模型（`small` 约 460 MB），然后到「媒体库」点「立即扫描」。
@@ -198,7 +198,7 @@ python -m venv .venv
 
 ## 验证范围与已知限制
 
-- 镜像 `ghcr.io/apadn/subharbor:1.0.0`（同 `:latest`，1.36 GB）在 Windows Docker Desktop（WSL2，linux/amd64）上构建并启动验证：健康检查通过、非 root（UID 10001）、内置 ffmpeg 7.1.6、`faster-whisper 1.2.1` / `ctranslate2 4.9.3` 可导入、静态页面与扫描/设置/仪表盘接口正常；离线包为 `dist/subharbor-1.0.0-linux-amd64.tar`（328 MB）。
+- 镜像 `ghcr.io/apadn/subharbor:1.1.0`（同 `:latest`，1.36 GB）在 Windows Docker Desktop（WSL2，linux/amd64）上构建并启动验证：健康检查通过、非 root（UID 10001）、内置 ffmpeg 7.1.6、`faster-whisper 1.2.1` / `ctranslate2 4.9.3` 可导入、静态页面与扫描/设置/仪表盘接口正常；登录验证（未登录 401、注册管理员、退出后 401、错误密码 401）与 Ollama / llama.cpp 模型检测接口（本地模拟服务）通过；离线包为 `dist/subharbor-1.1.0-linux-amd64.tar`（328 MB）。
 - 未在真实 Ollama / llama.cpp 与真实 Whisper 模型权重上跑完整端到端推理：翻译请求、状态探测与界面联调使用本地模拟 Ollama HTTP 服务验证；Whisper 适配层使用模拟 `faster_whisper` 模块验证，并核对了已安装的 faster-whisper 1.2.1 的函数签名。
 - 镜像面向 `linux/amd64`，未在 ARM64 NAS 上验证。
 - 仅支持 CPU 推理，不启用 CUDA / OpenVINO。
