@@ -21,7 +21,7 @@
 
 ## 快速开始（Docker Compose）
 
-1. 编辑 `docker-compose.yml`，把 `/volume1/video:/media` 与 `/volume1/docker/subharbor:/data` 改为 NAS 上的实际路径（Unraid 常用 `/mnt/user/...`；SMB / WebDAV 挂载目录扫描不到，需使用本地卷路径）。
+1. 编辑 `docker-compose.yml`，把 `/volume1/video:/media` 与 `/volume1/docker/subharbor:/data` 改为 NAS 上的实际路径（SMB / WebDAV 挂载目录扫描不到，需使用本地卷路径）。
 2. 准备翻译服务（见下一节）；不翻译可在启动后到「引擎」页把后端改为「不翻译」。
 3. 构建并启动：
 

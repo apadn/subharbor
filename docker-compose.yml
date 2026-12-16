@@ -9,7 +9,6 @@ services:
     environment:
       TZ: Asia/Shanghai
     volumes:
-      # 改成 NAS 上的实际路径：群晖 /volume1/video、/volume1/docker/subharbor；Unraid /mnt/user/...
       - /volume1/video:/media
       - /volume1/docker/subharbor:/data
     extra_hosts:
