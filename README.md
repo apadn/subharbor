@@ -21,17 +21,15 @@
 
 ## 快速开始（Docker Compose）
 
-1. 编辑 `docker-compose.yml`：
-   - 把 `/volume1/video:/media:rw` 改为 NAS 上的实际媒体路径（SMB / WebDAV 挂载目录扫描不到，需使用本地卷路径）。
-   - 按实际目录结构修改 `SUBHARBOR_MEDIA_ROOTS`（容器内路径，英文逗号分隔）。
-2. 准备翻译服务（见下一节），或先把 `SUBHARBOR_TRANSLATOR_BACKEND` 设为 `none` 只生成原文。
+1. 编辑 `docker-compose.yml`，把 `/volume1/video:/media` 改为 NAS 上的实际媒体路径（SMB / WebDAV 挂载目录扫描不到，需使用本地卷路径）。
+2. 准备翻译服务（见下一节）；不翻译可在启动后到「引擎」页把后端改为「不翻译」。
 3. 构建并启动：
 
    ```bash
    docker compose up -d --build
    ```
 
-   国内网络：`build.args` 中把 `PIP_INDEX_URL` 改为清华镜像、`APT_MIRROR` 改为 `mirrors.aliyun.com`；无法直连 Docker Hub 时把 `BASE_IMAGE` 改为可达的镜像源地址（如 `docker.1ms.run/library/python:3.13-slim`）。
+   国内网络可用 `docker build --build-arg` 指定镜像源（`BASE_IMAGE`、`PIP_INDEX_URL`、`APT_MIRROR`），再执行 `docker compose up -d --no-build`。
 
    已有离线镜像包时无需构建，直接导入后启动：
 
@@ -43,8 +41,6 @@
 
 容器以 UID `10001` 运行，`/data` 与 `/media` 需要对其可写；使用命名卷 `subharbor-data` 时无需处理，若把 `/data` 改为本地绑定挂载，请先 `chown -R 10001:10001 ./data`。
 
-`docker-compose.yml` 中通过环境变量设置的配置项会在界面里显示为「已锁定」，不能从界面修改；删掉对应环境变量即可在界面中调整。
-
 ## 翻译服务
 
 ### Ollama
@@ -54,7 +50,6 @@ ollama pull qwen2.5:1.5b-instruct
 ```
 
 - 宿主机运行 Ollama：compose 已通过 `extra_hosts` 映射 `host.docker.internal`，默认地址 `http://host.docker.internal:11434` 可直接使用。Linux 宿主机若 Ollama 只监听回环地址，需以 `OLLAMA_HOST=0.0.0.0:11434` 启动。
-- 与 compose 一起运行：`docker compose --profile local-llm up -d`，然后把 `SUBHARBOR_TRANSLATOR_BASE_URL` 改为 `http://ollama:11434`，模型拉取命令为 `docker compose exec ollama ollama pull qwen2.5:1.5b-instruct`。
 
 ### llama.cpp
 
@@ -71,7 +66,7 @@ llama-server -m qwen2.5-1.5b-instruct-q4_k_m.gguf \
 
 ## Whisper 模型
 
-- 在线下载：在「引擎」页点击「下载并加载模型」，模型缓存到 `<数据目录>/models/whisper`（容器内为 `/data/models/whisper`）。国内网络可在 compose 中设置 `HF_ENDPOINT=https://hf-mirror.com`。
+- 在线下载：在「引擎」页点击「下载并加载模型」，模型缓存到 `<数据目录>/models/whisper`（容器内为 `/data/models/whisper`）。国内网络可设置环境变量 `HF_ENDPOINT=https://hf-mirror.com`。
 - 离线部署：把 CTranslate2 格式的 faster-whisper 模型目录（包含 `model.bin`、`config.json`、`tokenizer.json`、`vocabulary.txt`）放到 `/data/models/whisper` 下，例如 `/data/models/whisper/faster-whisper-small`，然后把 `whisper_model` 设为该目录（环境变量 `SUBHARBOR_WHISPER_MODEL=/data/models/whisper/faster-whisper-small`，或在界面填写）。目录存在且包含 `model.bin` 时视为已就绪。
 
 | 模型 | 约占用（下载 / 磁盘） | 适用场景 |
@@ -83,7 +78,7 @@ llama-server -m qwen2.5-1.5b-instruct-q4_k_m.gguf \
 
 ## 环境变量
 
-所有设置项都可用 `SUBHARBOR_<字段名大写>` 覆盖，优先级：环境变量 > 界面保存值（SQLite）> 默认值。列表用英文逗号分隔，布尔值接受 `true/false/1/0/yes/no/on/off`。
+所有设置项都可用 `SUBHARBOR_<字段名大写>` 覆盖，优先级：环境变量 > 界面保存值（SQLite）> 默认值；被环境变量覆盖的字段在界面中锁定、不可修改。列表用英文逗号分隔，布尔值接受 `true/false/1/0/yes/no/on/off`。
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -124,7 +119,7 @@ llama-server -m qwen2.5-1.5b-instruct-q4_k_m.gguf \
 
 - Whisper `small` + `int8`：模型与运行时内存约 1 GB 以内；`base` 约 0.5 GB；`medium` 约 2 GB 以上。
 - Ollama `qwen2.5:1.5b-instruct`：约 1–1.5 GB 内存。
-- 默认 compose 限制 `mem_limit: 3g`、`cpus: 2.0`，足以覆盖「small + 1.5B 翻译」的单任务组合。
+- 「small + 1.5B 翻译」单任务约需 2–3 GB 内存。
 - 内存 ≤ 2 GB 的 NAS：`tiny` 或 `base` + `qwen2.5:0.5b-instruct`（或 `none`）。
 - 转写速度取决于 CPU 单核性能与线程数，通常明显慢于实时；长视频建议让服务在夜间按队列顺序处理。状态栏与任务页可随时暂停队列或取消任务。
 

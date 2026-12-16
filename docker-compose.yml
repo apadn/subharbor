@@ -1,68 +1,19 @@
 services:
   subharbor:
-    build:
-      context: .
-      dockerfile: Dockerfile
-      args:
-        # 无法直连 Docker Hub 时改用镜像源，如 docker.1ms.run/library/python:3.13-slim
-        BASE_IMAGE: python:3.13-slim
-        # 国内网络可改为 https://pypi.tuna.tsinghua.edu.cn/simple
-        PIP_INDEX_URL: https://pypi.org/simple
-        # 国内网络可改为 mirrors.aliyun.com（替换 apt 源域名）
-        APT_MIRROR: ""
+    build: .
     image: ghcr.io/apadn/subharbor:latest
     container_name: subharbor
     restart: unless-stopped
     ports:
       - "8080:8080"
     environment:
-      SUBHARBOR_DATA_DIR: /data
-      # 容器内路径，对应下面的 volumes 映射；多个目录用英文逗号分隔
-      SUBHARBOR_MEDIA_ROOTS: /media/movies,/media/tv
-      SUBHARBOR_WHISPER_MODEL: small
-      SUBHARBOR_WHISPER_COMPUTE_TYPE: int8
-      SUBHARBOR_WHISPER_CPU_THREADS: "2"
-      SUBHARBOR_CHUNK_SECONDS: "600"
-      SUBHARBOR_TRANSLATOR_BACKEND: ollama
-      SUBHARBOR_TRANSLATOR_BASE_URL: http://host.docker.internal:11434
-      SUBHARBOR_TRANSLATOR_MODEL: qwen2.5:1.5b-instruct
-      SUBHARBOR_MAX_CONCURRENT_TASKS: "1"
-      SUBHARBOR_SCAN_INTERVAL_MINUTES: "30"
       TZ: Asia/Shanghai
-      # Hugging Face 下载缓慢时取消下一行注释
-      # HF_ENDPOINT: https://hf-mirror.com
     volumes:
-      # 媒体目录：服务需要在其中写入同名字幕文件，因此必须可写
-      - /volume1/video:/media:rw
+      # 改成 NAS 上的实际媒体目录
+      - /volume1/video:/media
       - subharbor-data:/data
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    # 低内存 NAS 建议保留限制，按机器实际情况调整
-    mem_limit: 3g
-    cpus: 2.0
-    logging:
-      driver: json-file
-      options:
-        max-size: "5m"
-        max-file: "3"
-
-  # 可选：让 Ollama 与 SubHarbor 运行在同一 compose 项目中
-  # 启用：docker compose --profile local-llm up -d
-  # 然后把 SUBHARBOR_TRANSLATOR_BASE_URL 改为 http://ollama:11434
-  ollama:
-    image: ollama/ollama:0.6.2
-    container_name: subharbor-ollama
-    profiles: ["local-llm"]
-    restart: unless-stopped
-    volumes:
-      - ollama-models:/root/.ollama
-    mem_limit: 2g
-    logging:
-      driver: json-file
-      options:
-        max-size: "5m"
-        max-file: "3"
 
 volumes:
   subharbor-data:
-  ollama-models:
