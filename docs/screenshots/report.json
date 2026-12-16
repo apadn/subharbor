@@ -1,0 +1,147 @@
+{
+  "console": [],
+  "pageerrors": [],
+  "failed_requests": [],
+  "checks": [
+    {
+      "name": "desktop overview: sidebar visible",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop overview: tabbar hidden",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop overview: no horizontal overflow",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop tasks: rows rendered",
+      "ok": true,
+      "detail": "rows=13"
+    },
+    {
+      "name": "desktop tasks: no horizontal overflow",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop tasks: search narrows rows",
+      "ok": true,
+      "detail": "13 -> 3"
+    },
+    {
+      "name": "desktop task sheet: shows title",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop task sheet: shows srt preview",
+      "ok": true,
+      "detail": "星际穿越.Interstellar.2014.1080p.BluRay.x264.mkv | C:\\Users\\X\\WorkBuddy\\2026-12-16-19-18-03\\.preview\\media\\movies | 已完成 | 已尝试 1 次 | "
+    },
+    {
+      "name": "desktop task sheet: closes",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop library: no horizontal overflow",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop engine: translator connected",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop engine: whisper model choices",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop engine: no horizontal overflow",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop engine: translator test returns translation",
+      "ok": true,
+      "detail": "译文 · 用时 0.07s | 【译】Hello world. This is a subtitle line."
+    },
+    {
+      "name": "desktop settings: no horizontal overflow",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop settings: auto_generate switch present",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop settings: dirty save bar appears",
+      "ok": true,
+      "detail": "有未保存的更改 还原 保存更改"
+    },
+    {
+      "name": "desktop settings: reset enabled when dirty",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "desktop settings: reset clears dirty state",
+      "ok": true,
+      "detail": "所有更改已保存 还原 保存更改"
+    },
+    {
+      "name": "desktop dark: dark background applied",
+      "ok": true,
+      "detail": "rgb(19, 19, 21)"
+    },
+    {
+      "name": "mobile: sidebar hidden",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "mobile: tabbar visible",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "mobile overview: no horizontal overflow",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "mobile tasks: no horizontal overflow",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "mobile sheet: anchored to bottom",
+      "ok": true,
+      "detail": "{'x': 0, 'y': 68.171875, 'width': 393, 'height': 783.828125}"
+    },
+    {
+      "name": "mobile library: no horizontal overflow",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "mobile engine: no horizontal overflow",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "mobile settings: no horizontal overflow",
+      "ok": true,
+      "detail": ""
+    }
+  ]
+}

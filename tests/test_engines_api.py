@@ -1,0 +1,330 @@
+"""Whisper 适配层、引擎接口与设置接口测试。"""
+
+from __future__ import annotations
+
+import sys
+import types
+from types import SimpleNamespace
+
+import pytest
+
+import app.main as main_mod
+from app.config import resolved_model_dir
+from app.engines import whisper as whisper_mod
+from app.engines.whisper import (
+    WhisperConfig,
+    WhisperEngine,
+    clear_model_cache,
+    is_model_present,
+    prepare_whisper,
+    whisper_status,
+)
+
+
+class FakeWhisperModel:
+    instances: list["FakeWhisperModel"] = []
+    init_kwargs: list[dict] = []
+    transcribe_kwargs: list[dict] = []
+    fail_with: Exception | None = None
+    segments: list[SimpleNamespace] = []
+    info: SimpleNamespace = SimpleNamespace(duration=100.0, language="en", language_probability=0.98)
+
+    def __init__(self, model_size_or_path, device="auto", device_index=0, compute_type="default",
+                 cpu_threads=0, num_workers=1, download_root=None, local_files_only=False, **kwargs):
+        if FakeWhisperModel.fail_with is not None:
+            raise FakeWhisperModel.fail_with
+        FakeWhisperModel.instances.append(self)
+        FakeWhisperModel.init_kwargs.append({
+            "model": model_size_or_path, "device": device, "compute_type": compute_type,
+            "cpu_threads": cpu_threads, "download_root": download_root,
+            "local_files_only": local_files_only,
+        })
+
+    def transcribe(self, audio, **kwargs):
+        FakeWhisperModel.transcribe_kwargs.append({"audio": audio, **kwargs})
+        return iter(list(FakeWhisperModel.segments)), FakeWhisperModel.info
+
+
+@pytest.fixture
+def fake_whisper(monkeypatch):
+    FakeWhisperModel.instances = []
+    FakeWhisperModel.init_kwargs = []
+    FakeWhisperModel.transcribe_kwargs = []
+    FakeWhisperModel.fail_with = None
+    FakeWhisperModel.info = SimpleNamespace(duration=100.0, language="ja", language_probability=0.98)
+    FakeWhisperModel.segments = [
+        SimpleNamespace(start=0.0, end=12.5, text=" こんにちは "),
+        SimpleNamespace(start=12.5, end=13.0, text="   "),
+        SimpleNamespace(start=13.0, end=25.0, text="世界"),
+    ]
+    module = types.ModuleType("faster_whisper")
+    module.WhisperModel = FakeWhisperModel
+    module.__version__ = "1.2.1"
+    monkeypatch.setitem(sys.modules, "faster_whisper", module)
+    clear_model_cache()
+    yield FakeWhisperModel
+    clear_model_cache()
+
+
+def make_cfg(tmp_path, **overrides) -> WhisperConfig:
+    base = dict(
+        model="small", device="cpu", compute_type="int8", cpu_threads=3, beam_size=1,
+        vad=True, language="auto", initial_prompt="", download_root=str(tmp_path / "models"),
+        local_only=False,
+    )
+    base.update(overrides)
+    return WhisperConfig(**base)
+
+
+def test_adapter_passes_cpu_int8_options_and_collects_segments(tmp_path, fake_whisper):
+    cfg = make_cfg(tmp_path, language="ja", initial_prompt="请使用简体中文标点", beam_size=2)
+    engine = WhisperEngine(cfg)
+    progress: list[float] = []
+    result = engine.transcribe("chunk.wav", on_progress=lambda f, t: progress.append(f))
+
+    assert fake_whisper.init_kwargs == [{
+        "model": "small", "device": "cpu", "compute_type": "int8", "cpu_threads": 3,
+        "download_root": str(tmp_path / "models"), "local_files_only": False,
+    }]
+    call = fake_whisper.transcribe_kwargs[0]
+    assert call["audio"] == "chunk.wav"
+    assert call["language"] == "ja"
+    assert call["beam_size"] == 2
+    assert call["vad_filter"] is True
+    assert call["condition_on_previous_text"] is False
+    assert call["temperature"] == 0.0
+    assert call["initial_prompt"] == "请使用简体中文标点"
+    assert call["vad_parameters"] == {"min_silence_duration_ms": 500}
+
+    assert [(s.start, s.end, s.text) for s in result.segments] == [(0.0, 12.5, "こんにちは"), (13.0, 25.0, "世界")]
+    assert result.language == "ja"
+    assert result.language_probability == pytest.approx(0.98)
+    assert progress and progress[-1] == 1.0
+
+
+def test_adapter_auto_language_and_vad_disabled(tmp_path, fake_whisper):
+    engine = WhisperEngine(make_cfg(tmp_path, language="auto", vad=False))
+    engine.transcribe("a.wav")
+    call = fake_whisper.transcribe_kwargs[0]
+    assert call["language"] is None
+    assert call["vad_filter"] is False
+    assert "vad_parameters" not in call
+    assert "initial_prompt" not in call
+    assert engine.name == "faster-whisper:small:int8"
+
+
+def test_model_is_cached_per_config_and_unloaded(tmp_path, fake_whisper):
+    cfg = make_cfg(tmp_path)
+    first = WhisperEngine(cfg)
+    first.transcribe("a.wav")
+    second = WhisperEngine(make_cfg(tmp_path))
+    second.transcribe("b.wav")
+    assert len(fake_whisper.instances) == 1
+    assert len(fake_whisper.transcribe_kwargs) == 2
+
+    other = WhisperEngine(make_cfg(tmp_path, cpu_threads=4))
+    other.transcribe("c.wav")
+    assert len(fake_whisper.instances) == 2
+
+    assert clear_model_cache() == 2
+    assert clear_model_cache() == 0
+
+
+def test_local_only_missing_model_fails_before_loading(tmp_path, fake_whisper):
+    engine = WhisperEngine(make_cfg(tmp_path, local_only=True, language="auto"))
+    with pytest.raises(RuntimeError, match="本地模式"):
+        engine.transcribe("a.wav")
+    assert fake_whisper.instances == []
+
+
+def test_abort_check_interrupts_transcribe(tmp_path, fake_whisper):
+    class Abort(Exception):
+        pass
+
+    def boom():
+        raise Abort()
+
+    engine = WhisperEngine(make_cfg(tmp_path))
+    with pytest.raises(Abort):
+        engine.transcribe("a.wav", abort_check=boom)
+
+
+def test_model_presence_detection(tmp_path):
+    cfg = make_cfg(tmp_path, model="small")
+    assert is_model_present(cfg) is False
+    snap = tmp_path / "models" / "models--Systran--faster-whisper-small" / "snapshots" / "abc123"
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text("{}", encoding="utf-8")
+    assert is_model_present(cfg) is False
+    (snap / "model.bin").write_bytes(b"x")
+    assert is_model_present(cfg) is True
+
+    local = tmp_path / "my-model"
+    (local / "snapshot").mkdir(parents=True)
+    (local / "snapshot" / "model.bin").write_bytes(b"x")
+    assert is_model_present(make_cfg(tmp_path, model=str(local))) is True
+    assert is_model_present(make_cfg(tmp_path, model=str(tmp_path / "nope"))) is False
+
+
+def test_prepare_status_and_unload(tmp_path, fake_whisper):
+    from app.config import Settings
+
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        whisper_model="small", whisper_compute_type="int8", whisper_cpu_threads=4,
+        whisper_model_dir=str(tmp_path / "models"),
+    )
+    status = whisper_status(settings, str(data_dir))
+    assert status["present"] is False
+    assert status["loaded"] is False
+    assert status["model_dir"] == str(tmp_path / "models")
+    assert status["approx_download_mb"] == 460
+
+    result = prepare_whisper(settings, str(data_dir))
+    assert result["ok"] is True
+    assert result["loaded"] is True
+    assert result["elapsed_seconds"] >= 0
+    status = whisper_status(settings, str(data_dir))
+    assert status["loaded"] is True
+
+    clear_model_cache()
+    assert whisper_status(settings, str(data_dir))["loaded"] is False
+
+    fake_whisper.fail_with = RuntimeError("下载失败：网络不可用")
+    failed = prepare_whisper(settings, str(data_dir))
+    assert failed["ok"] is False
+    assert failed["loaded"] is False
+    assert "网络不可用" in failed["error"]
+
+
+def test_whisper_model_dir_follows_data_dir(tmp_path):
+    from app.config import Settings
+
+    settings = Settings()
+    assert resolved_model_dir(settings, str(tmp_path)) == str(tmp_path / "models" / "whisper")
+    settings = Settings(whisper_model_dir=str(tmp_path / "custom"))
+    assert resolved_model_dir(settings, str(tmp_path)) == str(tmp_path / "custom")
+
+
+# --------------------------------------------------------------------------- API
+
+
+def test_settings_api_get_put_and_validation(client, env):
+    resp = client.get("/api/settings")
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert "settings" in payload and "env_locked" in payload
+    assert payload["settings"]["chunk_seconds"] == 60
+
+    resp = client.put("/api/settings", json={"chunk_seconds": 300, "whisper_model": "base"})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["settings"]["chunk_seconds"] == 300
+    assert body["settings"]["whisper_model"] == "base"
+    assert env.ctx.settings.load().whisper_model == "base"
+
+    bad = client.put("/api/settings", json={"chunk_seconds": 5})
+    assert bad.status_code == 422
+    assert "chunk_seconds" in bad.json()["detail"]
+    bad_url = client.put("/api/settings", json={"translator_base_url": "not-a-url"})
+    assert bad_url.status_code == 422
+    assert env.ctx.settings.load().chunk_seconds == 300
+
+
+def test_engines_status_api(client, env):
+    env.ctx.settings.save({
+        "translator_backend": "ollama", "translator_base_url": "http://127.0.0.1:9",
+        "translator_timeout_seconds": 10,
+    })
+    resp = client.get("/api/engines/status", params={"refresh": "true"})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert set(body) == {"whisper", "translator"}
+    assert body["whisper"]["model"] == "small"
+    assert body["whisper"]["loaded"] is False
+    assert body["translator"]["ok"] is False
+    assert body["translator"]["backend"] == "ollama"
+
+    # 缓存命中：第二次请求不刷新也应返回同样结构
+    again = client.get("/api/engines/status").json()
+    assert again["translator"]["ok"] is False
+
+
+def test_translator_test_api(client, env):
+    env.ctx.settings.save({"translator_backend": "none"})
+    resp = client.post("/api/engines/translator/test", json={"text": "Hello world"})
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True, "translation": "Hello world", "detail": "当前未启用翻译，返回原文"}
+
+    empty = client.post("/api/engines/translator/test", json={"text": "   "})
+    assert empty.status_code == 422
+
+    env.ctx.settings.save({
+        "translator_backend": "ollama", "translator_base_url": "http://127.0.0.1:9",
+        "translator_timeout_seconds": 10,
+    })
+    failed = client.post("/api/engines/translator/test", json={"text": "Hello"})
+    assert failed.status_code == 200
+    data = failed.json()
+    assert data["ok"] is False
+    assert data["error"]
+
+
+def test_whisper_prepare_and_unload_api(client, env, monkeypatch):
+    calls = []
+
+    def fake_prepare(settings, data_dir):
+        calls.append((settings.whisper_model, data_dir))
+        return {"ok": True, "present": True, "loaded": True, "model": settings.whisper_model,
+                "model_dir": "x", "elapsed_seconds": 0.1}
+
+    monkeypatch.setattr(main_mod, "prepare_whisper", fake_prepare)
+    resp = client.post("/api/engines/whisper/prepare")
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
+    assert calls and calls[0][0] == "small"
+
+    events = client.get("/api/dashboard").json()["events"]
+    assert any("Whisper 模型 small 已就绪" in e["message"] for e in events)
+
+    monkeypatch.setattr(main_mod, "prepare_whisper", lambda s, d: {"ok": False, "error": "磁盘已满"})
+    failed = client.post("/api/engines/whisper/prepare")
+    assert failed.status_code == 200
+    assert failed.json()["ok"] is False
+    events = client.get("/api/dashboard").json()["events"]
+    assert any("磁盘已满" in e["message"] for e in events)
+
+    unload = client.post("/api/engines/whisper/unload")
+    assert unload.status_code == 200
+    assert unload.json() == {"ok": True, "unloaded": 0}
+
+
+def test_scan_and_scans_api(client, env):
+    video = env.media / "movies" / "demo.mkv"
+    video.write_bytes(b"x" * 2048)
+    resp = client.post("/api/scan")
+    assert resp.status_code == 200, resp.text
+    summary = resp.json()
+    assert summary["ok"] is True
+    assert summary["videos_found"] == 1
+    assert summary["queued"] == 1
+
+    scans = client.get("/api/scans").json()
+    assert scans["last"]["id"] == summary["run_id"]
+    assert len(scans["items"]) >= 1
+
+    outside = client.post("/api/scan", json={"root": str(env.data_dir)})
+    assert outside.status_code == 200
+    assert outside.json()["ok"] is False
+
+
+def test_static_frontend_served(client):
+    index = client.get("/")
+    assert index.status_code == 200
+    assert "SubHarbor" in index.text
+    css = client.get("/static/app.css")
+    assert css.status_code == 200
+    assert "--accent" in css.text or "prefers-color-scheme" in css.text
+    js = client.get("/static/app.js")
+    assert js.status_code == 200
+    assert "renderView" in js.text

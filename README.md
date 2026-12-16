@@ -1,0 +1,203 @@
+# SubHarbor
+
+面向低性能 NAS 的本地 AI 字幕补全服务：自动扫描电影与剧集目录，发现缺少中文字幕的视频后，在 CPU 上用量化 Whisper 识别语音，再调用 Ollama 或 llama.cpp 上的量化小模型翻译，并在视频旁写入同名 SRT。全程本地运行，不依赖独立显卡与云端 API。
+
+## 功能
+
+- **增量扫描**：启动时、定时（默认 30 分钟）或手动扫描媒体目录；按文件大小与修改时间识别新增/变化文件，忽略隐藏目录、`@eaDir`、`#recycle` 等 NAS 系统目录。
+- **中文字幕检测**：识别 `zh` / `chs` / `chi` / `zh-CN` / `简体` 等语言标签；无标签时读取字幕内容按中文字符占比判断，支持 SRT / ASS / SSA / VTT 及 UTF-8、GB18030、Big5、UTF-16 编码。
+- **低资源语音识别**：faster-whisper（CTranslate2 `int8` 量化），纯 CPU 推理；音频按时长分段（默认 600 秒）并逐段落盘检查点。
+- **本地翻译**：Ollama 原生接口或 llama.cpp 的 OpenAI 兼容接口；按条数与字符数分批，输出行数不符时自动对半拆分重试；译文写入 SQLite 缓存，重复台词不重复请求。
+- **任务队列**：并发上限 1–4、优先级、暂停/恢复、取消、失败退避重试；服务重启后自动恢复运行中任务并从检查点续跑。
+- **单页 Web 界面**：按 SwiftUI 风格设计的桌面侧边栏与移动端底部标签栏，支持浅色 / 深色 / 跟随系统，无外部前端依赖。
+
+## 工作流程
+
+1. 扫描媒体目录；已有中文字幕的视频记为 `has_zh`，缺失的进入队列（关闭「自动生成字幕」时只记录不排队）。
+2. ffmpeg 解析媒体信息并抽取 16 kHz 单声道 WAV。
+3. 按 `chunk_seconds` 切分音频，逐块用 Whisper 转写，每块结果写入 `chunks/transcript_XXXX.json`。
+4. 合并字幕文本，按 `translator_batch_size` / `translator_batch_chars` 分批送本地模型翻译，每批写入 `translate/batch_XXXX.json`。
+5. 汇总写出 SRT 到视频同目录：`<视频同名><output_suffix>`，默认 `电影.mkv` → `电影.zh.srt`。
+
+## 快速开始（Docker Compose）
+
+1. 编辑 `docker-compose.yml`：
+   - 把 `/volume1/video:/media:rw` 改为 NAS 上的实际媒体路径（SMB / WebDAV 挂载目录扫描不到，需使用本地卷路径）。
+   - 按实际目录结构修改 `SUBHARBOR_MEDIA_ROOTS`（容器内路径，英文逗号分隔）。
+2. 准备翻译服务（见下一节），或先把 `SUBHARBOR_TRANSLATOR_BACKEND` 设为 `none` 只生成原文。
+3. 构建并启动：
+
+   ```bash
+   docker compose up -d --build
+   ```
+
+   国内网络：`build.args` 中把 `PIP_INDEX_URL` 改为清华镜像、`APT_MIRROR` 改为 `mirrors.aliyun.com`；无法直连 Docker Hub 时把 `BASE_IMAGE` 改为可达的镜像源地址（如 `docker.1ms.run/library/python:3.13-slim`）。
+
+   已有离线镜像包时无需构建，直接导入后启动：
+
+   ```bash
+   docker load -i subharbor-1.0.0-linux-amd64.tar
+   docker compose up -d --no-build
+   ```
+4. 打开 `http://NAS_IP:8080`，在「引擎」页下载 Whisper 模型（`small` 约 460 MB），然后到「媒体库」点「立即扫描」。
+
+容器以 UID `10001` 运行，`/data` 与 `/media` 需要对其可写；使用命名卷 `subharbor-data` 时无需处理，若把 `/data` 改为本地绑定挂载，请先 `chown -R 10001:10001 ./data`。
+
+`docker-compose.yml` 中通过环境变量设置的配置项会在界面里显示为「已锁定」，不能从界面修改；删掉对应环境变量即可在界面中调整。
+
+## 翻译服务
+
+### Ollama
+
+```bash
+ollama pull qwen2.5:1.5b-instruct
+```
+
+- 宿主机运行 Ollama：compose 已通过 `extra_hosts` 映射 `host.docker.internal`，默认地址 `http://host.docker.internal:11434` 可直接使用。Linux 宿主机若 Ollama 只监听回环地址，需以 `OLLAMA_HOST=0.0.0.0:11434` 启动。
+- 与 compose 一起运行：`docker compose --profile local-llm up -d`，然后把 `SUBHARBOR_TRANSLATOR_BASE_URL` 改为 `http://ollama:11434`，模型拉取命令为 `docker compose exec ollama ollama pull qwen2.5:1.5b-instruct`。
+
+### llama.cpp
+
+```bash
+llama-server -m qwen2.5-1.5b-instruct-q4_k_m.gguf \
+  --host 0.0.0.0 --port 8080 --ctx-size 4096 --alias qwen2.5-1.5b-instruct
+```
+
+在「引擎 → 本地翻译」中把后端改为 `llama.cpp`，服务地址填 `http://host.docker.internal:8080`（或实际 IP），模型名与 `--alias` 一致。
+
+### 模型选择
+
+推荐使用指令微调的小参数模型：Qwen2.5 1.5B Instruct（约 1–1.5 GB 内存）或 Qwen2.5 0.5B Instruct（约 0.5–0.8 GB 内存）。qwen3 系列默认开启思考模式，输出包含推理过程，不符合逐行编号的字幕翻译格式，不建议直接使用；如确需使用，请确认服务端已关闭思考模式并先点「测试翻译」验证输出格式。
+
+## Whisper 模型
+
+- 在线下载：在「引擎」页点击「下载并加载模型」，模型缓存到 `<数据目录>/models/whisper`（容器内为 `/data/models/whisper`）。国内网络可在 compose 中设置 `HF_ENDPOINT=https://hf-mirror.com`。
+- 离线部署：把 CTranslate2 格式的 faster-whisper 模型目录（包含 `model.bin`、`config.json`、`tokenizer.json`、`vocabulary.txt`）放到 `/data/models/whisper` 下，例如 `/data/models/whisper/faster-whisper-small`，然后把 `whisper_model` 设为该目录（环境变量 `SUBHARBOR_WHISPER_MODEL=/data/models/whisper/faster-whisper-small`，或在界面填写）。目录存在且包含 `model.bin` 时视为已就绪。
+
+| 模型 | 约占用（下载 / 磁盘） | 适用场景 |
+| --- | --- | --- |
+| `tiny` | 75 MB | 内存 ≤ 2 GB，速度快但准确率一般 |
+| `base` | 145 MB | 内存受限，普通话对白 |
+| `small` | 460 MB | 推荐，准确率与内存均衡 |
+| `medium` | 1.5 GB | CPU 较强、对准确率要求高 |
+
+## 环境变量
+
+所有设置项都可用 `SUBHARBOR_<字段名大写>` 覆盖，优先级：环境变量 > 界面保存值（SQLite）> 默认值。列表用英文逗号分隔，布尔值接受 `true/false/1/0/yes/no/on/off`。
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `SUBHARBOR_DATA_DIR` | `/data` | 数据目录：数据库、任务检查点、模型缓存 |
+| `SUBHARBOR_MEDIA_ROOTS` | `/media` | 媒体目录列表 |
+| `SUBHARBOR_OUTPUT_SUFFIX` | `.zh.srt` | 输出字幕后缀，必须以字幕扩展名结尾 |
+| `SUBHARBOR_AUTO_GENERATE` | `true` | 扫描到缺失字幕的视频时自动入队 |
+| `SUBHARBOR_SCAN_ON_STARTUP` | `true` | 服务启动后扫描一次 |
+| `SUBHARBOR_SCAN_INTERVAL_MINUTES` | `30` | 定时扫描间隔，`0` 关闭 |
+| `SUBHARBOR_MIN_FILE_SIZE_MB` | `1` | 小于该大小的视频跳过 |
+| `SUBHARBOR_BILINGUAL` | `false` | 双语字幕（原文 + 译文） |
+| `SUBHARBOR_WHISPER_MODEL` | `small` | `tiny` / `base` / `small` / `medium`，或本地模型目录 |
+| `SUBHARBOR_WHISPER_COMPUTE_TYPE` | `int8` | `int8` / `int8_float32` / `float32` |
+| `SUBHARBOR_WHISPER_CPU_THREADS` | `2` | 推理线程数，建议不超过物理核心数的一半 |
+| `SUBHARBOR_WHISPER_BEAM_SIZE` | `1` | 束搜索宽度，越大越慢 |
+| `SUBHARBOR_WHISPER_VAD` | `true` | VAD 静音过滤 |
+| `SUBHARBOR_WHISPER_LANGUAGE` | `auto` | 识别语言，`auto` 为自动检测 |
+| `SUBHARBOR_WHISPER_INITIAL_PROMPT` | 空 | 初始提示词，可填人名、专有名词 |
+| `SUBHARBOR_WHISPER_MODEL_DIR` | 空 | 自定义模型目录，空则用 `<数据目录>/models/whisper` |
+| `SUBHARBOR_WHISPER_LOCAL_ONLY` | `false` | 仅使用本地模型，不访问模型仓库 |
+| `SUBHARBOR_CHUNK_SECONDS` | `600` | 音频分段时长（60–3600 秒） |
+| `SUBHARBOR_TRANSLATOR_BACKEND` | `ollama` | `ollama` / `llamacpp` / `none` |
+| `SUBHARBOR_TRANSLATOR_BASE_URL` | `http://host.docker.internal:11434` | 翻译服务地址 |
+| `SUBHARBOR_TRANSLATOR_MODEL` | `qwen2.5:1.5b-instruct` | 模型名称 |
+| `SUBHARBOR_TRANSLATOR_NUM_CTX` | `4096` | Ollama 上下文长度 |
+| `SUBHARBOR_TRANSLATOR_TEMPERATURE` | `0.2` | 采样温度 |
+| `SUBHARBOR_TRANSLATOR_TIMEOUT_SECONDS` | `180` | 单批请求超时 |
+| `SUBHARBOR_TRANSLATOR_BATCH_SIZE` | `12` | 每批最多字幕条数 |
+| `SUBHARBOR_TRANSLATOR_BATCH_CHARS` | `900` | 每批最大字符数 |
+| `SUBHARBOR_TRANSLATE_TARGET` | `简体中文` | `简体中文` / `繁体中文` |
+| `SUBHARBOR_TRANSLATE_HINT` | 空 | 术语表与风格提示，会拼入系统提示词 |
+| `SUBHARBOR_MAX_CONCURRENT_TASKS` | `1` | 同时处理的任务数（1–4） |
+| `SUBHARBOR_TASK_MAX_ATTEMPTS` | `3` | 单个任务最大尝试次数 |
+| `SUBHARBOR_KEEP_TEMP_FILES` | `false` | 成功后保留任务工作目录 |
+| `SUBHARBOR_FFMPEG_BIN` | `ffmpeg` | ffmpeg 可执行文件路径 |
+
+## 资源参考
+
+- Whisper `small` + `int8`：模型与运行时内存约 1 GB 以内；`base` 约 0.5 GB；`medium` 约 2 GB 以上。
+- Ollama `qwen2.5:1.5b-instruct`：约 1–1.5 GB 内存。
+- 默认 compose 限制 `mem_limit: 3g`、`cpus: 2.0`，足以覆盖「small + 1.5B 翻译」的单任务组合。
+- 内存 ≤ 2 GB 的 NAS：`tiny` 或 `base` + `qwen2.5:0.5b-instruct`（或 `none`）。
+- 转写速度取决于 CPU 单核性能与线程数，通常明显慢于实时；长视频建议让服务在夜间按队列顺序处理。状态栏与任务页可随时暂停队列或取消任务。
+
+## 字幕命名与覆盖规则
+
+- 输出路径为视频同目录下的 `<视频同名><输出后缀>`。
+- 若目标路径已存在且不是中文字幕，依次退让到 `<视频同名>.zh.srt`、`<视频同名>.subharbor.srt`，不覆盖已有的外文字幕。
+- 同目录下已存在任何中文字幕（`xxx.zh.srt`、`xxx.chs&eng.ass`、内容为中文的 `xxx.srt` 等）的视频不入队；扫描时发现外部新增的中文字幕会取消尚未开始的排队任务。
+- 已生成的 SRT 被删除后，下一次扫描会重新入队。
+
+## 断点续传与重试
+
+- 每个任务的工作目录为 `/data/work/task-<id>/`：`audio.wav`、`chunks/chunk_XXXX.wav`、`chunks/transcript_XXXX.json`、`translate/batch_XXXX.json`。所有文件先写临时文件再原子替换，进程中断不会留下半截文件。
+- 服务重启后，`running` 任务退回队列，已完成的音频分段与翻译批次直接复用。
+- 翻译服务不可用、译文格式异常等瞬时错误按 30 秒、60 秒、120 秒……（上限 600 秒）退避重试，达到 `task_max_attempts` 后标记失败。
+- 文件不存在、无音轨、媒体损坏、时长为 0、无有效语音、目录不可写等永久错误直接失败，不重试。
+- 任务成功后清理工作目录；`keep_temp_files` 设为 `true` 可保留。
+
+## API
+
+交互式文档：`/api/docs`（OpenAPI：`/api/openapi.json`）。
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/health` | 健康检查 |
+| `GET /api/system` | 版本、主机、运行时长、内存、负载、磁盘 |
+| `GET /api/dashboard` | 总览：队列计数、媒体库统计、当前任务、最近任务、事件、引擎状态 |
+| `GET /api/settings` / `PUT /api/settings` | 读取 / 保存设置（校验失败返回 422） |
+| `GET /api/engines/status?refresh=true` | Whisper 与翻译服务状态，`refresh=true` 跳过翻译状态缓存 |
+| `POST /api/engines/whisper/prepare` | 下载并加载 Whisper 模型 |
+| `POST /api/engines/whisper/unload` | 卸载模型释放内存 |
+| `POST /api/engines/translator/test` | 用已保存的翻译配置翻译一句测试文本 |
+| `POST /api/scan` / `GET /api/scans` | 触发扫描（可传 `{"root": "..."}` 扫描子目录）/ 扫描记录 |
+| `GET /api/tasks` / `POST /api/tasks` | 任务列表（`status`、`q`、`limit`、`offset`）/ 直接创建任务 |
+| `GET /api/tasks/{id}` | 任务详情 |
+| `POST /api/tasks/{id}/retry` / `cancel` / `priority` | 重试 / 取消 / 调整优先级 |
+| `GET /api/tasks/{id}/subtitle` | 读取已生成字幕内容 |
+| `DELETE /api/tasks/{id}` / `POST /api/tasks/clear` | 删除单个任务记录 / 按状态批量清理 |
+| `GET /api/media` / `POST /api/media/{id}/enqueue` / `ignore` | 媒体列表 / 加入队列 / 忽略 |
+| `POST /api/queue/pause` / `resume` | 暂停 / 恢复队列 |
+
+## 界面
+
+桌面端（侧边栏 + 工具栏）与移动端（底部标签栏 + 底部弹出面板），随系统切换浅色/深色主题。
+
+| 桌面总览 | 桌面任务队列 | 移动端总览 | 移动端任务详情 |
+| --- | --- | --- | --- |
+| ![桌面总览](docs/screenshots/desktop-01-overview.png) | ![桌面任务](docs/screenshots/desktop-02-tasks.png) | ![移动总览](docs/screenshots/mobile-01-overview.png) | ![移动详情](docs/screenshots/mobile-03-task-sheet.png) |
+
+更多截图见 `docs/screenshots/`。
+
+## 本地开发与测试
+
+```bash
+python -m venv .venv
+.venv/Scripts/python -m pip install -r requirements-dev.txt    # Linux / macOS 用 .venv/bin/python
+.venv/Scripts/python -m pytest -q
+```
+
+- 测试默认使用模拟转写/翻译引擎与假媒体文件；`TestRealFfmpeg` 使用 `imageio-ffmpeg` 自带的 ffmpeg 验证真实音频抽取与分段。
+- 启动开发服务（需要本机有 ffmpeg）：
+
+  ```bash
+  SUBHARBOR_DATA_DIR=./data .venv/Scripts/python -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8080
+  ```
+
+- 只能以单进程运行（`--workers 1`），队列调度器、扫描定时器与 SQLite 写锁都在进程内。
+
+## 验证范围与已知限制
+
+- 镜像 `ghcr.io/apadn/subharbor:1.0.0`（同 `:latest`，1.36 GB）在 Windows Docker Desktop（WSL2，linux/amd64）上构建并启动验证：健康检查通过、非 root（UID 10001）、内置 ffmpeg 7.1.6、`faster-whisper 1.2.1` / `ctranslate2 4.9.3` 可导入、静态页面与扫描/设置/仪表盘接口正常；离线包为 `dist/subharbor-1.0.0-linux-amd64.tar`（328 MB）。
+- 未在真实 Ollama / llama.cpp 与真实 Whisper 模型权重上跑完整端到端推理：翻译请求、状态探测与界面联调使用本地模拟 Ollama HTTP 服务验证；Whisper 适配层使用模拟 `faster_whisper` 模块验证，并核对了已安装的 faster-whisper 1.2.1 的函数签名。
+- 镜像面向 `linux/amd64`，未在 ARM64 NAS 上验证。
+- 仅支持 CPU 推理，不启用 CUDA / OpenVINO。
+- 首次下载模型需要容器可访问 Hugging Face（或配置的 `HF_ENDPOINT` 镜像）。
+- 无转写速度基准数据，不同 CPU 差异较大。
