@@ -35,7 +35,7 @@
    已有离线镜像包时无需构建，直接导入后启动：
 
    ```bash
-   docker load -i subharbor-1.1.1-linux-amd64.tar
+   docker load -i subharbor-1.1.2-linux-amd64.tar
    docker compose up -d --no-build
    ```
 4. 打开 `http://NAS_IP:8080`，首次访问先注册管理员账号并登录；在「引擎」页下载 Whisper 模型（`small` 约 460 MB），然后到「媒体库」点「立即扫描」。
@@ -71,7 +71,7 @@ llama-server -m qwen2.5-1.5b-instruct-q4_k_m.gguf \
 
 - 在线下载：在「引擎」页点击「下载并加载模型」，模型缓存到 `<数据目录>/models/whisper`（容器内为 `/data/models/whisper`）。国内网络可设置环境变量 `HF_ENDPOINT=https://hf-mirror.com`。
 - 手动下载：`https://hf-mirror.com/Systran/faster-whisper-small` 或 `https://huggingface.co/Systran/faster-whisper-small`（其他规模把末尾 `small` 换成 `tiny` / `base` / `medium`）；「引擎」页的未下载提示里也带当前模型的这两个链接。
-- 离线部署：把上面仓库的全部文件放到 `/data/models/whisper/faster-whisper-small`（即宿主机数据目录下的 `models/whisper/faster-whisper-small`，其他规模把目录名里的 `small` 换成对应值，包含 `model.bin`、`config.json`、`tokenizer.json`、`vocabulary.txt`），刷新页面即自动识别，无需设置环境变量；目录和文件需对容器用户 UID 10001 可读。也可以把 `whisper_model`（或 `SUBHARBOR_WHISPER_MODEL`）设为任意包含 `model.bin` 的目录路径。
+- 离线部署：把上面仓库的全部文件放到 `/data/models/whisper/faster-whisper-small`（即宿主机数据目录下的 `models/whisper/faster-whisper-small`，其他规模把目录名里的 `small` 换成对应值，包含 `model.bin`、`config.json`、`tokenizer.json`、`vocabulary.txt`），刷新页面即自动识别，无需设置环境变量；目录和文件需对容器运行用户可读（默认 UID/GID 10001，可用 `PUID` / `PGID` 指定，启动时会把数据目录归属改为该 ID）。也可以把 `whisper_model`（或 `SUBHARBOR_WHISPER_MODEL`）设为任意包含 `model.bin` 的目录路径。
 
 | 模型 | 约占用（下载 / 磁盘） | 适用场景 |
 | --- | --- | --- |
@@ -118,6 +118,8 @@ llama-server -m qwen2.5-1.5b-instruct-q4_k_m.gguf \
 | `SUBHARBOR_TASK_MAX_ATTEMPTS` | `3` | 单个任务最大尝试次数 |
 | `SUBHARBOR_KEEP_TEMP_FILES` | `false` | 成功后保留任务工作目录 |
 | `SUBHARBOR_FFMPEG_BIN` | `ffmpeg` | ffmpeg 可执行文件路径 |
+| `PUID` | `10001` | 容器运行 UID，启动时同步调整 `/data` 归属 |
+| `PGID` | `10001` | 容器运行 GID |
 | `SUBHARBOR_AUTH_ENABLED` | `true` | 密码登录验证，关闭后无需登录即可访问 |
 
 ## 资源参考
@@ -198,7 +200,7 @@ python -m venv .venv
 
 ## 验证范围与已知限制
 
-- 镜像 `ghcr.io/apadn/subharbor:1.1.1`（同 `:latest`，1.36 GB）在 Windows Docker Desktop（WSL2，linux/amd64）上构建并启动验证：健康检查通过、非 root（UID 10001）、内置 ffmpeg 7.1.6、`faster-whisper 1.2.1` / `ctranslate2 4.9.3` 可导入、静态页面与扫描/设置/仪表盘接口正常；登录验证（未登录 401、注册管理员、退出后 401、错误密码 401）与 Ollama / llama.cpp 模型检测接口（本地模拟服务）通过；手动放置到 `/data/models/whisper/faster-whisper-small` 的真实 faster-whisper-small 权重无需环境变量即可识别并加载（int8，约 3.9 秒）；离线包为 `dist/subharbor-1.1.1-linux-amd64.tar`（328 MB）。
+- 镜像 `ghcr.io/apadn/subharbor:1.1.2`（同 `:latest`，1.36 GB）在 Windows Docker Desktop（WSL2，linux/amd64）上构建并启动验证：健康检查通过、非 root（默认 UID/GID 10001，`PUID` / `PGID` 可覆盖）、内置 ffmpeg 7.1.6、`faster-whisper 1.2.1` / `ctranslate2 4.9.3` 可导入、静态页面与扫描/设置/仪表盘接口正常；登录验证（未登录 401、注册管理员、退出后 401、错误密码 401）与 Ollama / llama.cpp 模型检测接口（本地模拟服务）通过；手动放置到 `/data/models/whisper/faster-whisper-small` 的真实 faster-whisper-small 权重无需环境变量即可识别并加载（int8，约 3.9 秒）；离线包为 `dist/subharbor-1.1.2-linux-amd64.tar`（328 MB）。
 - 未在真实 Ollama / llama.cpp 上跑完整端到端翻译：翻译请求、状态探测与界面联调使用本地模拟 Ollama HTTP 服务验证；Whisper 已用真实 faster-whisper-small 权重验证离线加载，未跑完整音频转写流水线。
 - 镜像面向 `linux/amd64`，未在 ARM64 NAS 上验证。
 - 仅支持 CPU 推理，不启用 CUDA / OpenVINO。

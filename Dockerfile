@@ -18,7 +18,7 @@ RUN if [ -n "$APT_MIRROR" ]; then \
         /etc/apt/sources.list.d/debian.sources; \
     fi \
  && apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+ && apt-get install -y --no-install-recommends ffmpeg ca-certificates gosu \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -27,12 +27,14 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -i "${PIP_INDEX_URL}" -r requirements.txt
 
 COPY app ./app
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-RUN useradd --system --uid 10001 --create-home --home-dir /home/subharbor --shell /usr/sbin/nologin subharbor \
+RUN groupadd --system --gid 10001 subharbor \
+ && useradd --system --uid 10001 --gid 10001 --create-home --home-dir /home/subharbor --shell /usr/sbin/nologin subharbor \
+ && chmod +x /usr/local/bin/docker-entrypoint.sh \
  && mkdir -p /data /media \
  && chown -R subharbor:subharbor /data /home/subharbor
 
-USER subharbor
 EXPOSE 8080
 VOLUME ["/data"]
 
@@ -40,4 +42,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD ["python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3).status == 200 else 1)"]
 
 # 必须单进程（--workers 1）：队列调度器与扫描器运行在进程内
+ENTRYPOINT ["docker-entrypoint.sh"]
 CMD ["uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8080", "--workers", "1", "--proxy-headers"]

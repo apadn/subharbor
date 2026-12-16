@@ -10,7 +10,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 APP_NAME = "SubHarbor"
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 
 ENV_PREFIX = "SUBHARBOR_"
 DATA_DIR_ENV = "SUBHARBOR_DATA_DIR"
