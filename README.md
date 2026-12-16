@@ -7,7 +7,8 @@
 - **增量扫描**：启动时、定时（默认 30 分钟）或手动扫描媒体目录；按文件大小与修改时间识别新增/变化文件，忽略隐藏目录、`@eaDir`、`#recycle` 等 NAS 系统目录。
 - **中文字幕检测**：识别 `zh` / `chs` / `chi` / `zh-CN` / `简体` 等语言标签；无标签时读取字幕内容按中文字符占比判断，支持 SRT / ASS / SSA / VTT 及 UTF-8、GB18030、Big5、UTF-16 编码。
 - **低资源语音识别**：faster-whisper（CTranslate2 `int8` 量化），纯 CPU 推理；音频按时长分段（默认 600 秒）并逐段落盘检查点。
-- **本地翻译**：Ollama 原生接口或 llama.cpp 的 OpenAI 兼容接口；按条数与字符数分批，输出行数不符时自动对半拆分重试；译文写入 SQLite 缓存，重复台词不重复请求。
+- **本地翻译**：Ollama 原生接口或 llama.cpp 的 OpenAI 兼容接口；填入服务地址后自动检测本地模型并可选择填入；按条数与字符数分批，输出行数不符时自动对半拆分重试；译文写入 SQLite 缓存，重复台词不重复请求。
+- **访问验证**：密码登录默认开启，首次访问注册管理员账号，登录后可在设置页添加成员、修改密码或关闭登录验证。
 - **任务队列**：并发上限 1–4、优先级、暂停/恢复、取消、失败退避重试；服务重启后自动恢复运行中任务并从检查点续跑。
 - **单页 Web 界面**：按 SwiftUI 风格设计的桌面侧边栏与移动端底部标签栏，支持浅色 / 深色 / 跟随系统，无外部前端依赖。
 
@@ -37,7 +38,7 @@
    docker load -i subharbor-1.0.0-linux-amd64.tar
    docker compose up -d --no-build
    ```
-4. 打开 `http://NAS_IP:8080`，在「引擎」页下载 Whisper 模型（`small` 约 460 MB），然后到「媒体库」点「立即扫描」。
+4. 打开 `http://NAS_IP:8080`，首次访问先注册管理员账号并登录；在「引擎」页下载 Whisper 模型（`small` 约 460 MB），然后到「媒体库」点「立即扫描」。
 
 ## 翻译服务
 
@@ -58,6 +59,10 @@ llama-server -m qwen2.5-1.5b-instruct-q4_k_m.gguf \
 
 在「引擎 → 本地翻译」中把后端改为 `llama.cpp`，服务地址填 `http://host.docker.internal:8080`（或实际 IP），模型名与 `--alias` 一致。
 
+### 自动检测模型
+
+在「引擎 → 本地翻译」填入服务地址后自动请求服务的模型列表（Ollama 用 `/api/tags`，llama.cpp 用 `/v1/models`），在「选择模型并填入…」下拉框里选中即可写入模型名称；也可点「检测模型」手动刷新。
+
 ### 模型选择
 
 推荐使用指令微调的小参数模型：Qwen2.5 1.5B Instruct（约 1–1.5 GB 内存）或 Qwen2.5 0.5B Instruct（约 0.5–0.8 GB 内存）。qwen3 系列默认开启思考模式，输出包含推理过程，不符合逐行编号的字幕翻译格式，不建议直接使用；如确需使用，请确认服务端已关闭思考模式并先点「测试翻译」验证输出格式。
@@ -65,7 +70,8 @@ llama-server -m qwen2.5-1.5b-instruct-q4_k_m.gguf \
 ## Whisper 模型
 
 - 在线下载：在「引擎」页点击「下载并加载模型」，模型缓存到 `<数据目录>/models/whisper`（容器内为 `/data/models/whisper`）。国内网络可设置环境变量 `HF_ENDPOINT=https://hf-mirror.com`。
-- 离线部署：把 CTranslate2 格式的 faster-whisper 模型目录（包含 `model.bin`、`config.json`、`tokenizer.json`、`vocabulary.txt`）放到 `/data/models/whisper` 下，例如 `/data/models/whisper/faster-whisper-small`，然后把 `whisper_model` 设为该目录（环境变量 `SUBHARBOR_WHISPER_MODEL=/data/models/whisper/faster-whisper-small`，或在界面填写）。目录存在且包含 `model.bin` 时视为已就绪。
+- 手动下载：`https://hf-mirror.com/Systran/faster-whisper-small` 或 `https://huggingface.co/Systran/faster-whisper-small`（其他规模把末尾 `small` 换成 `tiny` / `base` / `medium`）；「引擎」页的未下载提示里也带当前模型的这两个链接。
+- 离线部署：把上面仓库的全部文件放到 `/data/models/whisper/faster-whisper-small`（其他规模同理，包含 `model.bin`、`config.json`、`tokenizer.json`、`vocabulary.txt`），再把环境变量 `SUBHARBOR_WHISPER_MODEL=/data/models/whisper/faster-whisper-small` 加入 compose 并重启容器。目录存在且包含 `model.bin` 时视为已就绪。
 
 | 模型 | 约占用（下载 / 磁盘） | 适用场景 |
 | --- | --- | --- |
@@ -112,6 +118,7 @@ llama-server -m qwen2.5-1.5b-instruct-q4_k_m.gguf \
 | `SUBHARBOR_TASK_MAX_ATTEMPTS` | `3` | 单个任务最大尝试次数 |
 | `SUBHARBOR_KEEP_TEMP_FILES` | `false` | 成功后保留任务工作目录 |
 | `SUBHARBOR_FFMPEG_BIN` | `ffmpeg` | ffmpeg 可执行文件路径 |
+| `SUBHARBOR_AUTH_ENABLED` | `true` | 密码登录验证，关闭后无需登录即可访问 |
 
 ## 资源参考
 
@@ -150,6 +157,9 @@ llama-server -m qwen2.5-1.5b-instruct-q4_k_m.gguf \
 | `POST /api/engines/whisper/prepare` | 下载并加载 Whisper 模型 |
 | `POST /api/engines/whisper/unload` | 卸载模型释放内存 |
 | `POST /api/engines/translator/test` | 用已保存的翻译配置翻译一句测试文本 |
+| `POST /api/engines/translator/models` | 按后端与服务地址检测本地模型列表 |
+| `GET /api/auth/status` | 登录开关、当前登录用户、是否已有账号 |
+| `POST /api/auth/register` / `login` / `logout` / `password` | 注册（首个账号为管理员）/ 登录 / 退出 / 修改密码 |
 | `POST /api/scan` / `GET /api/scans` | 触发扫描（可传 `{"root": "..."}` 扫描子目录）/ 扫描记录 |
 | `GET /api/tasks` / `POST /api/tasks` | 任务列表（`status`、`q`、`limit`、`offset`）/ 直接创建任务 |
 | `GET /api/tasks/{id}` | 任务详情 |
@@ -192,5 +202,6 @@ python -m venv .venv
 - 未在真实 Ollama / llama.cpp 与真实 Whisper 模型权重上跑完整端到端推理：翻译请求、状态探测与界面联调使用本地模拟 Ollama HTTP 服务验证；Whisper 适配层使用模拟 `faster_whisper` 模块验证，并核对了已安装的 faster-whisper 1.2.1 的函数签名。
 - 镜像面向 `linux/amd64`，未在 ARM64 NAS 上验证。
 - 仅支持 CPU 推理，不启用 CUDA / OpenVINO。
-- 首次下载模型需要容器可访问 Hugging Face（或配置的 `HF_ENDPOINT` 镜像）。
+- 密码登录、注册、改密与模型自动检测已在真实服务上完成浏览器走查（桌面 + 移动端，Ollama 与 llama.cpp 检测走本地模拟服务），见 `docs/screenshots/auth-*.png`、`engine-0*.png`。
+- 首次下载模型需要容器可访问 Hugging Face（或配置的 `HF_ENDPOINT` 镜像）；网络不通时可从「引擎」页给出的链接手动下载。
 - 无转写速度基准数据，不同 CPU 差异较大。

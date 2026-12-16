@@ -323,3 +323,62 @@ def check_translator(settings: Settings, timeout: float = 4.0) -> dict[str, Any]
     except ValueError:
         result["detail"] = "服务返回内容无法解析"
     return result
+
+
+def list_translator_models(backend: str, base_url: str, timeout: float = 4.0) -> dict[str, Any]:
+    """探测翻译服务并返回可选的本地模型名称。"""
+    backend = (backend or "").strip().lower()
+    url = (base_url or "").strip()
+    result: dict[str, Any] = {
+        "ok": False, "backend": backend, "base_url": _api_root(url) if url else url,
+        "models": [], "detail": "",
+    }
+    if backend not in ("ollama", "llamacpp"):
+        result["detail"] = "不支持的翻译后端"
+        return result
+    base = _api_root(url)
+    if not (base.startswith("http://") or base.startswith("https://")):
+        result["detail"] = "服务地址必须以 http:// 或 https:// 开头"
+        return result
+    try:
+        with httpx.Client(timeout=httpx.Timeout(timeout, connect=2.5)) as client:
+            if backend == "ollama":
+                resp = client.get(f"{base}/api/tags")
+                if resp.status_code >= 400:
+                    result["detail"] = f"Ollama 返回 {resp.status_code}：{_error_snippet(resp)}"
+                    return result
+                data = resp.json()
+                models = [
+                    str(m.get("name", "")).strip()
+                    for m in (data.get("models") or []) if isinstance(m, dict)
+                ]
+                result["models"] = [m for m in models if m]
+                result["ok"] = True
+                result["detail"] = (
+                    f"检测到 {len(result['models'])} 个模型" if result["models"]
+                    else "Ollama 已连接，但还没有安装模型"
+                )
+                return result
+            resp = client.get(f"{base}/v1/models")
+            if resp.status_code >= 400:
+                result["detail"] = f"llama.cpp 返回 {resp.status_code}：{_error_snippet(resp)}"
+                return result
+            data = resp.json()
+            models = [
+                str(m.get("id", "")).strip()
+                for m in (data.get("data") or []) if isinstance(m, dict)
+            ]
+            result["models"] = [m for m in models if m]
+            result["ok"] = True
+            result["detail"] = (
+                f"检测到 {len(result['models'])} 个模型" if result["models"]
+                else "llama.cpp 已连接，但服务未返回模型列表"
+            )
+            return result
+    except httpx.TimeoutException:
+        result["detail"] = "连接超时，请检查服务地址和端口"
+    except httpx.HTTPError as exc:
+        result["detail"] = f"无法连接：{exc}"
+    except (ValueError, AttributeError):
+        result["detail"] = "服务返回内容无法解析"
+    return result

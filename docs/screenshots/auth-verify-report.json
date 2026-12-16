@@ -1,0 +1,163 @@
+{
+  "passed": 31,
+  "failed": 0,
+  "results": [
+    {
+      "name": "mobile register gate shown",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "mobile register card inside viewport",
+      "ok": true,
+      "detail": "{'x': 16, 'y': 167.8125, 'width': 361, 'height': 516.359375}"
+    },
+    {
+      "name": "desktop register gate shown",
+      "ok": true,
+      "detail": "首次使用，请先注册管理员账号"
+    },
+    {
+      "name": "desktop register has 3 inputs",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "register detects password mismatch",
+      "ok": true,
+      "detail": "两次输入的密码不一致"
+    },
+    {
+      "name": "register logs in and opens app",
+      "ok": true,
+      "detail": "admin"
+    },
+    {
+      "name": "auth-locked class removed",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "overview rendered after register",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "settings auth switch is on",
+      "ok": true,
+      "detail": "true"
+    },
+    {
+      "name": "settings shows current account",
+      "ok": true,
+      "detail": "admin 管理员 · 当前已登录 退出登录 修改密码"
+    },
+    {
+      "name": "change password validates empty input",
+      "ok": true,
+      "detail": "['请输入当前密码和新密码']"
+    },
+    {
+      "name": "logout returns to login gate",
+      "ok": true,
+      "detail": "输入账号密码后继续"
+    },
+    {
+      "name": "login gate has 2 inputs",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "wrong password rejected",
+      "ok": true,
+      "detail": "用户名或密码错误"
+    },
+    {
+      "name": "login succeeds",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "default unreachable url shows detect error",
+      "ok": true,
+      "detail": "Ollama 返回 502：upstream connect failed: 由于目标计算机积极拒绝，无法连接。 (os error 10061) 检测模型"
+    },
+    {
+      "name": "auto detect lists ollama models",
+      "ok": true,
+      "detail": "['选择模型并填入…', 'qwen2.5:1.5b-instruct', 'qwen3:1.7b', 'llama3:8b']"
+    },
+    {
+      "name": "picking model fills model input",
+      "ok": true,
+      "detail": "qwen3:1.7b"
+    },
+    {
+      "name": "picking model marks form dirty",
+      "ok": true,
+      "detail": "有未保存的更改 还原 保存更改"
+    },
+    {
+      "name": "settings saved with detected model",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "llama.cpp backend detects model",
+      "ok": true,
+      "detail": "['选择模型并填入…', 'qwen2.5-1.5b-q4.gguf']"
+    },
+    {
+      "name": "llama.cpp model fills input",
+      "ok": true,
+      "detail": "qwen2.5-1.5b-q4.gguf"
+    },
+    {
+      "name": "reset restores saved ollama settings",
+      "ok": true,
+      "detail": "http://127.0.0.1:11435"
+    },
+    {
+      "name": "test translate works",
+      "ok": true,
+      "detail": "译文 · 用时 0.05s 模拟译文：Welcome to the submarine. Hold your breath and don't make a sound."
+    },
+    {
+      "name": "mobile login gate shown when users exist",
+      "ok": true,
+      "detail": "输入账号密码后继续"
+    },
+    {
+      "name": "mobile login opens app with tabbar",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "mobile overview has no horizontal overflow",
+      "ok": true,
+      "detail": "393"
+    },
+    {
+      "name": "mobile account block inside viewport",
+      "ok": true,
+      "detail": "{'x': 16, 'y': 341.34375, 'width': 361, 'height': 219.234375}"
+    },
+    {
+      "name": "mobile settings no horizontal overflow",
+      "ok": true,
+      "detail": "393"
+    },
+    {
+      "name": "no unexpected console errors",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "name": "no unexpected failed requests",
+      "ok": true,
+      "detail": "[]"
+    }
+  ],
+  "console_errors": [],
+  "failed_requests": []
+}

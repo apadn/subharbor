@@ -80,6 +80,9 @@ class Settings(BaseModel):
     task_max_attempts: int = Field(default=3, ge=1, le=10)
     keep_temp_files: bool = False
 
+    # ---- 访问控制 ----
+    auth_enabled: bool = True
+
     @field_validator("media_roots")
     @classmethod
     def _norm_roots(cls, value: list[str]) -> list[str]:

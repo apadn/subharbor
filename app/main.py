@@ -20,21 +20,24 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
-from . import db
+from . import auth, db
 from .config import (
     APP_NAME, VERSION, WHISPER_COMPUTE_TYPES, WHISPER_LANGUAGES, SettingsStore,
     data_dir_from_env, resolved_model_dir,
 )
 from .context import AppContext
 from .engines import (
-    build_translator, check_translator, clear_model_cache, prepare_whisper, whisper_status,
+    build_translator, check_translator, clear_model_cache, list_translator_models,
+    prepare_whisper, whisper_status,
 )
 from .engines.base import TranslatorError
 from .engines.whisper import MODEL_LABELS
 from .queue import QueueManager
 from .scanner import LibraryScanner, list_scans
 from .schemas import (
-    ClearTasksRequest, PriorityRequest, ScanRequest, TaskCreateRequest, TestTranslateRequest,
+    ClearTasksRequest, LoginRequest, PasswordChangeRequest, PriorityRequest,
+    RegisterRequest, ScanRequest, TaskCreateRequest, TestTranslateRequest,
+    TranslatorModelsRequest,
 )
 
 log = logging.getLogger("subharbor")
@@ -242,6 +245,100 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
     )
     app.state.ctx = ctx
 
+    public_api = {
+        "/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/register", "/api/auth/logout",
+    }
+
+    @app.middleware("http")
+    async def auth_guard(request: Request, call_next):
+        request.state.user = None
+        settings = ctx.settings.load()
+        if settings.auth_enabled:
+            token = request.cookies.get(auth.COOKIE_NAME)
+            if token:
+                request.state.user = auth.session_user(str(ctx.db_path), token)
+            path = request.url.path
+            if path.startswith("/api/") and path not in public_api and request.state.user is None:
+                return JSONResponse(status_code=401, content={"detail": "请先登录", "code": "unauthorized"})
+        return await call_next(request)
+
+    # ------------------------------------------------------------------ auth
+    def _auth_status(ctx_: AppContext, request: Request, enabled: bool) -> dict[str, Any]:
+        user = getattr(request.state, "user", None)
+        users = auth.count_users(str(ctx_.db_path))
+        return {
+            "enabled": enabled,
+            "authenticated": (not enabled) or user is not None,
+            "user": user,
+            "has_users": users > 0,
+            "registration_open": users == 0,
+        }
+
+    @app.get("/api/auth/status")
+    def get_auth_status(request: Request) -> dict[str, Any]:
+        c: AppContext = request.app.state.ctx
+        return _auth_status(c, request, bool(c.settings.load().auth_enabled))
+
+    @app.post("/api/auth/register")
+    def post_auth_register(request: Request, payload: RegisterRequest) -> JSONResponse:
+        c: AppContext = request.app.state.ctx
+        try:
+            user, token = auth.register_user(
+                str(c.db_path), payload.username, payload.password,
+                allow_existing=getattr(request.state, "user", None) is not None,
+            )
+        except auth.AuthError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.message) from exc
+        db.add_event(c.db_path, f"新账号注册：{user['username']}", kind="auth")
+        resp = JSONResponse({
+            "ok": True, "user": user,
+            "auth": {
+                "enabled": bool(c.settings.load().auth_enabled), "authenticated": True,
+                "user": user, "has_users": True, "registration_open": False,
+            },
+        })
+        auth.set_session_cookie(resp, token)
+        return resp
+
+    @app.post("/api/auth/login")
+    def post_auth_login(request: Request, payload: LoginRequest) -> JSONResponse:
+        c: AppContext = request.app.state.ctx
+        try:
+            user, token = auth.login_user(str(c.db_path), payload.username, payload.password)
+        except auth.AuthError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.message) from exc
+        db.add_event(c.db_path, f"账号登录：{user['username']}", kind="auth")
+        resp = JSONResponse({"ok": True, "user": user})
+        auth.set_session_cookie(resp, token)
+        return resp
+
+    @app.post("/api/auth/logout")
+    def post_auth_logout(request: Request) -> JSONResponse:
+        c: AppContext = request.app.state.ctx
+        user = getattr(request.state, "user", None)
+        auth.logout(str(c.db_path), request.cookies.get(auth.COOKIE_NAME))
+        if user:
+            db.add_event(c.db_path, f"账号退出：{user['username']}", kind="auth")
+        resp = JSONResponse({"ok": True})
+        auth.clear_session_cookie(resp)
+        return resp
+
+    @app.post("/api/auth/password")
+    def post_auth_password(request: Request, payload: PasswordChangeRequest) -> dict[str, Any]:
+        c: AppContext = request.app.state.ctx
+        user = getattr(request.state, "user", None)
+        if user is None:
+            raise HTTPException(status_code=401, detail="请先登录")
+        try:
+            auth.change_password(
+                str(c.db_path), int(user["id"]), payload.old_password, payload.new_password,
+                keep_token=request.cookies.get(auth.COOKIE_NAME),
+            )
+        except auth.AuthError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.message) from exc
+        db.add_event(c.db_path, f"账号修改密码：{user['username']}", kind="auth")
+        return {"ok": True}
+
     # ------------------------------------------------------------------ health/system
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -355,6 +452,10 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
         if unloaded:
             db.add_event(c.db_path, "已卸载 Whisper 模型，释放内存", kind="engine")
         return {"ok": True, "unloaded": unloaded}
+
+    @app.post("/api/engines/translator/models")
+    def engines_translator_models(request: Request, payload: TranslatorModelsRequest) -> dict[str, Any]:
+        return list_translator_models(payload.backend, payload.base_url)
 
     @app.post("/api/engines/translator/test")
     def engines_translator_test(request: Request, payload: TestTranslateRequest) -> dict[str, Any]:

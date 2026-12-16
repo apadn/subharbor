@@ -15,7 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.config import Settings  # noqa: E402
 from app.engines.base import TranslationFormatError, TranslatorError  # noqa: E402
 from app.engines.translator import (  # noqa: E402
-    LlamaCppTranslator, OllamaTranslator, build_messages, check_translator, parse_translations,
+    LlamaCppTranslator, OllamaTranslator, build_messages, check_translator,
+    list_translator_models, parse_translations,
 )
 from app.pipeline import make_batches, translation_cache_key  # noqa: E402
 
@@ -223,3 +224,41 @@ class TestHttpAdapters:
         assert down["ok"] is False and down["detail"]
         none = check_translator(Settings(translator_backend="none"))
         assert none["ok"] is True and "未启用翻译" in none["detail"]
+
+
+class TestListTranslatorModels:
+    def test_ollama_models(self, mock_llm):
+        mock_llm["routes"][("GET", "/api/tags")] = (
+            200, {"models": [{"name": "qwen2.5:1.5b-instruct"}, {"name": "qwen3:1.7b"}]}
+        )
+        res = list_translator_models("ollama", mock_llm["url"] + "/")
+        assert res["ok"] is True
+        assert res["models"] == ["qwen2.5:1.5b-instruct", "qwen3:1.7b"]
+        assert "2" in res["detail"]
+
+    def test_ollama_empty_and_http_error(self, mock_llm):
+        mock_llm["routes"][("GET", "/api/tags")] = (200, {"models": []})
+        res = list_translator_models("ollama", mock_llm["url"])
+        assert res["ok"] is True and res["models"] == []
+        assert "还没有安装模型" in res["detail"]
+        mock_llm["routes"][("GET", "/api/tags")] = (500, {"error": "boom"})
+        bad = list_translator_models("ollama", mock_llm["url"])
+        assert bad["ok"] is False and "500" in bad["detail"]
+
+    def test_llamacpp_models_and_errors(self, mock_llm):
+        mock_llm["routes"][("GET", "/v1/models")] = (200, {"data": [{"id": "qwen.gguf"}]})
+        res = list_translator_models("llamacpp", mock_llm["url"] + "/v1")
+        assert res["ok"] is True and res["models"] == ["qwen.gguf"]
+        unreachable = list_translator_models("llamacpp", "http://127.0.0.1:9", timeout=1)
+        assert unreachable["ok"] is False and "无法连接" in unreachable["detail"]
+        assert list_translator_models("none", mock_llm["url"])["ok"] is False
+        assert list_translator_models("ollama", "ftp://example")["ok"] is False
+
+    def test_api_models_endpoint(self, client, mock_llm):
+        mock_llm["routes"][("GET", "/api/tags")] = (200, {"models": [{"name": "qwen2.5:1.5b-instruct"}]})
+        resp = client.post(
+            "/api/engines/translator/models", json={"backend": "ollama", "base_url": mock_llm["url"]}
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["ok"] is True and body["models"] == ["qwen2.5:1.5b-instruct"]

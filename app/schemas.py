@@ -26,3 +26,23 @@ class TaskCreateRequest(BaseModel):
 
 class ClearTasksRequest(BaseModel):
     status: Literal["done", "failed", "canceled"]
+
+
+class RegisterRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class PasswordChangeRequest(BaseModel):
+    old_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=1, max_length=256)
+
+
+class TranslatorModelsRequest(BaseModel):
+    backend: Literal["ollama", "llamacpp"] = "ollama"
+    base_url: str = Field(min_length=1, max_length=500)

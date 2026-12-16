@@ -17,6 +17,7 @@ from .translator import (
     build_messages,
     build_translator,
     check_translator,
+    list_translator_models,
     parse_translations,
 )
 from .whisper import (
@@ -38,7 +39,7 @@ def build_transcriber(settings, data_dir: str) -> WhisperEngine:
 __all__ = [
     "AbortCheck", "ProgressCallback", "Transcriber", "TranscribeResult", "TranscriptSegment",
     "TranslationFormatError", "Translator", "TranslatorError", "build_transcriber",
-    "build_translator", "check_translator", "build_messages", "parse_translations",
+    "build_translator", "check_translator", "list_translator_models", "build_messages", "parse_translations",
     "OllamaTranslator", "LlamaCppTranslator", "NoopTranslator", "WhisperConfig", "WhisperEngine",
     "clear_model_cache", "config_from_settings", "is_model_loaded", "is_model_present",
     "prepare_whisper", "whisper_status",

@@ -37,6 +37,10 @@ const ICONS = {
   eject: '<path d="M5 12.5 12 6l7 6.5H5ZM5 17h14"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/>',
   bolt: '<path d="M13 2.5 4.5 13.5H11l-1 8 8.5-11H12l1-8Z"/>',
+  person: '<circle cx="12" cy="8" r="3.6"/><path d="M5 19.6a7 7 0 0 1 14 0"/>',
+  lock: '<rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/><path d="M12 14.5v2.5"/>',
+  logout: '<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="m10 8-4 4 4 4M6 12h9"/>',
+  key: '<circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 8.2-8.2M16 7l2.5 2.5M13.5 9.5 16 12"/>',
 };
 
 function icon(name, size = 18, cls = "") {
@@ -89,6 +93,11 @@ const state = {
   loadError: null,
   online: true,
   route: { name: "overview", taskId: null },
+  auth: {
+    enabled: true, authenticated: false, ready: false, user: null, hasUsers: false,
+    mode: "login", username: "", password: "", password2: "", error: "", busy: false,
+  },
+  translatorModels: { key: "", loading: false, models: [], detail: "", error: "", seq: 0 },
   dashboard: null,
   overviewSig: "",
   tasks: { items: [], total: 0, counts: null, status: "all", q: "", limit: 30, loading: false, sig: "" },
@@ -242,9 +251,13 @@ async function api(path, opts = {}) {
   let data = null;
   if (text) { try { data = JSON.parse(text); } catch (err) { data = null; } }
   if (!resp.ok) {
+    if (resp.status === 401 && data && data.code === "unauthorized") handleUnauthorized();
     let detail = data && data.detail !== undefined ? data.detail : null;
     if (detail && typeof detail !== "string") detail = JSON.stringify(detail);
-    throw new Error(detail || `请求失败（HTTP ${resp.status}）`);
+    const error = new Error(detail || `请求失败（HTTP ${resp.status}）`);
+    error.status = resp.status;
+    error.unauthorized = resp.status === 401;
+    throw error;
   }
   return data;
 }
@@ -307,6 +320,13 @@ function sidebarHtml() {
   }).join("");
   const eng = sideEngineSummary();
   const version = (state.dashboard && state.dashboard.version) || "1.0.0";
+  const user = state.auth.enabled && state.auth.authenticated ? state.auth.user : null;
+  const account = user
+    ? `<div class="side-account">
+        <div class="side-account-user">${icon("person", 15)}<span class="side-account-name" title="${esc(user.username)}">${esc(user.username)}</span></div>
+        <button type="button" class="side-foot-btn" data-action="logout" title="退出登录" aria-label="退出登录">${icon("logout", 14)}<span>退出</span></button>
+      </div>`
+    : "";
   return `
     <div class="brand">
       <div class="brand-logo">${LOGO_SVG}</div>
@@ -319,6 +339,7 @@ function sidebarHtml() {
       <span class="side-engine-dot ${eng.cls}"></span>
       <span class="grow"><span class="side-engine-title" style="display:block">${esc(eng.title)}</span><span class="side-engine-sub" style="display:block">${esc(eng.sub)}</span></span>
     </a>
+    ${account}
     <div class="side-foot">
       <span class="side-foot-version">v${esc(version)}</span>
       <button class="side-foot-btn" data-action="cycle-theme" title="切换外观（跟随系统 / 浅色 / 深色）">${icon(themeIcon(), 14)}<span>${themeShort()}</span></button>
@@ -827,7 +848,28 @@ function saveBarHtml() {
 
 function updateSaveBar() {
   const bar = document.querySelector(".save-bar");
-  if (bar) bar.outerHTML = saveBarHtml();
+  if (!bar) return;
+  const dirty = isDirty(), saving = !!state.busy.save;
+  const text = bar.querySelector(".save-bar-text");
+  if (text) {
+    const clean = dirty ? "dirty" : "clean";
+    if (text.dataset.state !== clean) {
+      text.dataset.state = clean;
+      text.className = `save-bar-text${dirty ? " dirty" : ""}`;
+      text.innerHTML = dirty ? '<span class="dirty-dot"></span>有未保存的更改' : `${icon("check", 14)}所有更改已保存`;
+    }
+  }
+  const reset = bar.querySelector('[data-action="reset-form"]');
+  if (reset) reset.disabled = !(dirty && !saving);
+  const save = bar.querySelector('[data-action="save-settings"]');
+  if (save) {
+    save.disabled = !(dirty && !saving);
+    const mode = saving ? "saving" : "idle";
+    if (save.dataset.mode !== mode) {
+      save.dataset.mode = mode;
+      save.innerHTML = saving ? '<span class="spinner"></span>正在保存…' : "保存更改";
+    }
+  }
 }
 
 function syncForm(reset = false) {
@@ -856,6 +898,124 @@ function translatorStatusPill(t) {
   return plainPill("已连接", "green");
 }
 
+// ------------------------------------------------------------------ translator model detection
+function translatorModelsKey() {
+  if (!state.form) return "";
+  const backend = state.form.translator_backend;
+  const url = String(state.form.translator_base_url || "").trim().replace(/\/+$/, "");
+  return backend === "none" ? "" : `${backend}|${url}`;
+}
+
+function modelDetectBoxHtml() {
+  const f = state.form;
+  if (!f || f.translator_backend === "none") return "";
+  const retry = `<button type="button" class="btn btn-sm btn-ghost" data-action="detect-models">${icon("refresh", 13)}检测模型</button>`;
+  const url = String(f.translator_base_url || "").trim().replace(/\/+$/, "");
+  if (!/^https?:\/\//i.test(url)) {
+    return `<div class="model-detect"><span class="field-hint">填入以 http:// 或 https:// 开头的服务地址后自动检测本地模型。</span></div>`;
+  }
+  const d = state.translatorModels;
+  const key = translatorModelsKey();
+  if (d.key !== key) {
+    return `<div class="model-detect">${icon("info", 14)}<span class="grow">填入地址后会自动检测本地模型，也可以手动检测。</span>${retry}</div>`;
+  }
+  if (d.loading) {
+    return `<div class="model-detect loading"><span class="spinner"></span><span>正在检测本地模型…</span></div>`;
+  }
+  if (d.error) {
+    return `<div class="model-detect err">${icon("alert", 14)}<span class="grow">${esc(d.error)}</span>${retry}</div>`;
+  }
+  if (!d.models.length) {
+    return `<div class="model-detect">${icon("info", 14)}<span class="grow">${esc(d.detail || "已连接，但未发现可用模型")}</span>${retry}</div>`;
+  }
+  const cur = f.translator_model || "";
+  const opts = d.models.map((m) => {
+    const selected = m === cur || (!d.models.includes(cur) && cur && m === `${cur}:latest`);
+    return `<option value="${esc(m)}" ${selected ? "selected" : ""}>${esc(m)}</option>`;
+  }).join("");
+  return `<div class="model-detect ok">
+    <div class="model-detect-head"><span>${icon("check", 13)}检测到 ${d.models.length} 个本地模型</span>${retry}</div>
+    <select class="field-input model-select" data-action="pick-model" aria-label="选择本地模型">
+      <option value="">选择模型并填入…</option>${opts}
+    </select>
+  </div>`;
+}
+
+function updateModelDetectBox() {
+  const box = $id("model-detect-box");
+  if (box) {
+    const html = modelDetectBoxHtml();
+    if (box.innerHTML !== html) box.innerHTML = html;
+  }
+  const list = $id("engine-models");
+  const models = state.translatorModels.models || [];
+  if (list && models.length) {
+    list.innerHTML = models.map((m) => `<option value="${esc(m)}"></option>`).join("");
+  }
+}
+
+function resetTranslatorModels() {
+  state.translatorModels = {
+    key: "", loading: false, models: [], detail: "", error: "",
+    seq: (state.translatorModels.seq || 0) + 1,
+  };
+}
+
+async function detectTranslatorModels(manual = false) {
+  if (!state.form) return;
+  const backend = state.form.translator_backend;
+  const url = String(state.form.translator_base_url || "").trim().replace(/\/+$/, "");
+  if (backend === "none") return;
+  if (!/^https?:\/\//i.test(url)) {
+    if (manual) toast("请先填写以 http:// 或 https:// 开头的服务地址", "info");
+    return;
+  }
+  const key = `${backend}|${url}`;
+  const cur = state.translatorModels;
+  if (!manual) {
+    if (cur.key === key && (cur.loading || cur.models.length || cur.detail || cur.error)) return;
+    if (cur.key === key && cur.loading) return;
+  }
+  const seq = (cur.seq || 0) + 1;
+  state.translatorModels = { key, loading: true, models: [], detail: "", error: "", seq };
+  updateModelDetectBox();
+  try {
+    const res = await api("/api/engines/translator/models", {
+      method: "POST", body: { backend, base_url: url },
+    });
+    if (state.translatorModels.seq !== seq) return;
+    state.translatorModels = {
+      key, loading: false, models: res.models || [], detail: res.detail || "",
+      error: res.ok ? "" : (res.detail || "检测失败"), seq,
+    };
+  } catch (err) {
+    if (state.translatorModels.seq !== seq) return;
+    state.translatorModels = {
+      key, loading: false, models: [], detail: "", error: err.message || "检测失败", seq,
+    };
+  }
+  updateModelDetectBox();
+  if (manual && state.translatorModels.error) toast(state.translatorModels.error, "error");
+}
+
+const debouncedDetectModels = debounce(() => { detectTranslatorModels(false); }, 650);
+
+function whisperRepoId(model) {
+  const m = String(model || "").trim();
+  if (!m || m.startsWith("/") || m.startsWith(".") || /^[A-Za-z]:[\\/]/.test(m) || m.includes("\\")) return "";
+  if (m.includes("/")) return /^[\w.-]+\/[\w.-]+$/.test(m) ? m : "";
+  return `Systran/faster-whisper-${m}`;
+}
+
+function whisperDownloadLinks(model, modelDir) {
+  const repo = whisperRepoId(model);
+  if (!repo) return "";
+  const safe = esc(repo);
+  const base = `${modelDir.replace(/\/+$/, "")}/faster-whisper-${esc(model)}`;
+  const hint = String(model).includes("/") ? "" : `<br>下载后把仓库内全部文件放到 <code>${base}</code>，再把环境变量 <code>SUBHARBOR_WHISPER_MODEL=${base}</code> 加入 compose 并重启容器。`;
+  return `<span class="download-links">手动下载：<a href="https://hf-mirror.com/${safe}" target="_blank" rel="noopener noreferrer">hf-mirror.com/${safe}</a> · <a href="https://huggingface.co/${safe}" target="_blank" rel="noopener noreferrer">huggingface.co/${safe}</a>${hint}</span>`;
+}
+
 function viewEngine() {
   syncForm();
   const f = state.form;
@@ -865,7 +1025,7 @@ function viewEngine() {
   const t = eng && eng.translator;
   const res = state.settingsPayload.resolved || {};
   const options = state.settingsPayload.options || {};
-  const modelDir = (w && w.model_dir) || res.whisper_model_dir || "";
+  const modelDir = ((w && w.model_dir) || res.whisper_model_dir || "").replace(/\\/g, "/").replace(/\/+$/, "");
   const preparing = !!state.busy.prepare;
 
   // ---- Whisper 状态说明
@@ -880,7 +1040,7 @@ function viewEngine() {
       whisperNote = `<div class="engine-note">${icon("info", 16)}<div><b>模型 ${esc(w.model)} 已下载，尚未加载到内存。</b> 开始处理任务时会自动加载。<br><span class="field-hint">模型目录：<code>${esc(modelDir)}</code></span></div></div>`;
       whisperAction = `<button class="btn btn-sm btn-tinted" data-action="prepare-whisper" ${preparing ? "disabled" : ""}>${preparing ? '<span class="spinner"></span>正在加载…' : icon("bolt", 14) + "立即加载"}</button>`;
     } else {
-      whisperNote = `<div class="engine-note warn">${icon("alert", 16)}<div><b>模型 ${esc(w.model)} 尚未下载。</b> 首次加载会从 Hugging Face 下载 CTranslate2 量化模型${w.approx_download_mb ? `（约 ${w.approx_download_mb} MB）` : ""}到 <code>${esc(modelDir)}</code>，之后即可完全离线运行。${w.local_only ? " 当前已开启「仅使用本地模型」，请先手动放置模型文件或暂时关闭该选项。" : ""}</div></div>`;
+      whisperNote = `<div class="engine-note warn">${icon("alert", 16)}<div><b>模型 ${esc(w.model)} 尚未下载。</b> 首次加载会从 Hugging Face 下载 CTranslate2 量化模型${w.approx_download_mb ? `（约 ${w.approx_download_mb} MB）` : ""}到 <code>${esc(modelDir)}</code>，之后即可完全离线运行。${w.local_only ? " 当前已开启「仅使用本地模型」，请先手动放置模型文件或暂时关闭该选项。" : ""}${whisperDownloadLinks(w.model, modelDir)}</div></div>`;
       whisperAction = `<button class="btn btn-sm btn-primary" data-action="prepare-whisper" ${preparing ? "disabled" : ""}>${preparing ? '<span class="spinner"></span>正在下载并加载…' : icon("download", 14) + "下载并加载模型"}</button>`;
     }
   }
@@ -940,8 +1100,6 @@ function viewEngine() {
       trNote = `<div class="engine-note ok">${icon("check", 16)}<div><b>${esc(t.detail || "已连接")}</b>${t.latency_ms != null ? ` · ${t.latency_ms} ms` : ""}</div></div>`;
     }
   }
-  const modelChips = t && t.models && t.models.length
-    ? `<div class="model-chips">${t.models.slice(0, 12).map((m) => `<span class="model-chip ${m === f.translator_model || m === f.translator_model + ":latest" ? "current" : ""}">${esc(m)}</span>`).join("")}</div>` : "";
   const backendLabel = BACKEND_LABELS[backend] || backend;
   const urlPlaceholder = "http://host.docker.internal:11434";
   const modelPlaceholder = backend === "llamacpp" ? "例如 qwen2.5-1.5b-instruct-q4_k_m.gguf" : "qwen2.5:1.5b-instruct";
@@ -954,7 +1112,7 @@ function viewEngine() {
   const trFields = backend === "none" ? "" : `
     <div class="form-grid" style="margin-top:16px">
       <div class="field"><label class="field-label" for="in-url">服务地址</label><input id="in-url" class="field-input" type="url" inputmode="url" spellcheck="false" data-setting="translator_base_url" value="${esc(f.translator_base_url)}" placeholder="${urlPlaceholder}" ${dis("translator_base_url")}><div class="field-hint">${backend === "llamacpp" ? "llama.cpp server 地址，例如 http://host.docker.internal:8080" : "Ollama 地址，容器内可用 http://host.docker.internal:11434 或 compose 服务名"}</div></div>
-      <div class="field"><label class="field-label" for="in-model">模型名称</label><input id="in-model" class="field-input" list="engine-models" spellcheck="false" data-setting="translator_model" value="${esc(f.translator_model)}" placeholder="${modelPlaceholder}" ${dis("translator_model")}><datalist id="engine-models">${(t && t.models || []).map((m) => `<option value="${esc(m)}"></option>`).join("")}</datalist><div class="field-hint">${backend === "llamacpp" ? "需与 llama-server 加载的模型名一致；单模型服务可保持默认" : `量化小模型即可，例如 qwen2.5:1.5b-instruct（约 1 GB 内存），拉取：<code>ollama pull ${esc(f.translator_model || "qwen2.5:1.5b-instruct")}</code>`}</div></div>
+      <div class="field"><label class="field-label" for="in-model">模型名称</label><input id="in-model" class="field-input" list="engine-models" spellcheck="false" data-setting="translator_model" value="${esc(f.translator_model)}" placeholder="${modelPlaceholder}" ${dis("translator_model")}><datalist id="engine-models">${(t && t.models || []).map((m) => `<option value="${esc(m)}"></option>`).join("")}</datalist><div id="model-detect-box" class="model-detect-wrap">${modelDetectBoxHtml()}</div><div class="field-hint">${backend === "llamacpp" ? "需与 llama-server 加载的模型名一致；单模型服务可保持默认" : `量化小模型即可，例如 qwen2.5:1.5b-instruct（约 1 GB 内存），拉取：<code>ollama pull ${esc(f.translator_model || "qwen2.5:1.5b-instruct")}</code>`}</div></div>
       <div class="field"><label class="field-label" for="sel-ctx">上下文长度 num_ctx</label><select id="sel-ctx" class="field-input" data-setting="translator_num_ctx" data-numeric="1" ${dis("translator_num_ctx")}>${ctxOptions.map((n) => `<option value="${n}" ${Number(f.translator_num_ctx) === n ? "selected" : ""}>${n} tokens</option>`).join("")}</select><div class="field-hint">必须大于单批字幕长度，4096 通常足够。</div></div>
       <div class="field"><label class="field-label" for="in-temp">温度 <span class="optional">越高越自由，字幕翻译建议 0–0.3</span></label><div class="range"><input id="in-temp" type="range" min="0" max="1" step="0.05" data-setting="translator_temperature" value="${Number.isFinite(temp) ? temp : 0.2}" ${dis("translator_temperature")}><span class="range-value" data-range-value="translator_temperature">${(Number.isFinite(temp) ? temp : 0.2).toFixed(2)}</span></div></div>
       <div class="field"><div class="field-label">批量条数 ${locked("translator_batch_size") ? '<span class="locked-tag">已锁定</span>' : ""}</div><div class="row-between"><span class="field-hint">每次请求翻译的字幕条数，小模型建议 8–16</span>${stepper("translator_batch_size", 1, 50)}</div></div>
@@ -980,7 +1138,6 @@ function viewEngine() {
         <div><div class="field-label">翻译后端</div><div class="field-hint" style="margin-top:3px">当前保存：${esc(backendLabel)}${backend !== "none" ? ` · ${esc(state.settingsPayload.settings.translator_model)}` : ""}</div></div>
         ${segControl(backends, backend, "set", "translator_backend")}
       </div>
-      ${modelChips ? `<div class="field-hint" style="margin-top:10px">${backend === "llamacpp" ? "服务端模型列表" : "已安装的 Ollama 模型"}（点击名称可快速填入）：${modelChips.replace(/<span class="model-chip ([^"]*)">([^<]*)<\/span>/g, (m, cls, name) => `<button type="button" class="model-chip ${cls}" data-action="set-text" data-key="translator_model" data-value="${name}">${name}</button>`)}</div>` : ""}
       ${trFields}
       <div style="margin-top:18px;padding-top:16px;border-top:1px solid var(--separator)">
         <div class="field-label" style="margin-bottom:8px">测试翻译</div>
@@ -1002,6 +1159,29 @@ function viewEngine() {
 }
 
 // ------------------------------------------------------------------ settings view
+function accountBlockHtml() {
+  const a = state.auth;
+  if (!a.enabled || !a.authenticated || !a.user) return "";
+  const u = a.user;
+  return `<div class="account-box">
+    <div class="row-between" style="gap:10px;flex-wrap:wrap">
+      <div class="row" style="gap:10px">
+        <div class="row-icon tone-blue" style="width:32px;height:32px;border-radius:9px">${icon("person", 16)}</div>
+        <div>
+          <div class="row-title" style="font-size:13.5px">${esc(u.username)}</div>
+          <div class="field-hint">${u.is_admin ? "管理员" : "成员"} · 当前已登录</div>
+        </div>
+      </div>
+      <button type="button" class="btn btn-sm btn-ghost" data-action="logout">${icon("logout", 14)}退出登录</button>
+    </div>
+    <div class="account-pass">
+      <input class="field-input" id="pw-old" type="password" autocomplete="current-password" placeholder="当前密码" aria-label="当前密码">
+      <input class="field-input" id="pw-new" type="password" autocomplete="new-password" placeholder="新密码（至少 6 位）" aria-label="新密码">
+      <button type="button" class="btn btn-sm" data-action="change-password">${icon("key", 14)}修改密码</button>
+    </div>
+  </div>`;
+}
+
 function viewSettings() {
   syncForm();
   const f = state.form;
@@ -1059,6 +1239,13 @@ function viewSettings() {
         ${settingRow("并发任务数", "同时处理的任务数量。低配 NAS 建议保持 1，避免 CPU 与内存争抢。", stepper("max_concurrent_tasks", 1, 4))}
         ${settingRow("失败最大尝试次数", "翻译服务暂时不可用等可恢复错误会自动退避重试，超过次数后标记失败。", stepper("task_max_attempts", 1, 10))}
         ${settingRow("保留临时文件", "任务完成后保留音频分块与检查点，仅用于排查问题，日常请关闭。", switchControl("keep_temp_files"))}
+      </section>
+
+      <section class="card form-card">
+        <div class="card-head"><div class="card-title">${icon("lock", 16)}访问与安全</div></div>
+        <div style="height:10px"></div>
+        ${settingRow("密码登录", "开启后必须先注册并登录账号才能使用界面与接口；关闭后局域网内可直接访问。", switchControl("auth_enabled"))}
+        ${accountBlockHtml()}
       </section>
 
       <section class="card">
@@ -1207,6 +1394,155 @@ function closeSheet() {
   }
 }
 
+// ------------------------------------------------------------------ auth gate
+function applyAuthStatus(st) {
+  state.auth.enabled = !!st.enabled;
+  state.auth.authenticated = !!st.authenticated;
+  state.auth.hasUsers = !!st.has_users;
+  state.auth.user = st.user || null;
+  state.auth.ready = true;
+}
+
+function authLocked() {
+  return !!(state.auth.enabled && state.auth.ready && !state.auth.authenticated);
+}
+
+function authGateHtml() {
+  const a = state.auth;
+  const register = a.mode === "register";
+  const busy = !!a.busy;
+  return `<div class="auth-gate">
+    <div class="auth-card">
+      <div class="auth-logo">${LOGO_SVG}</div>
+      <div class="auth-name">SubHarbor</div>
+      <div class="auth-sub">${register ? (a.hasUsers ? "添加新账号" : "首次使用，请先注册管理员账号") : "输入账号密码后继续"}</div>
+      <form class="auth-form" id="auth-form" novalidate>
+        <div class="field">
+          <label class="field-label" for="auth-username">用户名</label>
+          <input class="field-input" id="auth-username" name="username" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="${register ? "2–24 位字母、数字或中文" : "用户名"}" value="${esc(a.username)}" data-auth-field="username" ${busy ? "disabled" : ""}>
+        </div>
+        <div class="field">
+          <label class="field-label" for="auth-password">密码</label>
+          <input class="field-input" id="auth-password" name="password" type="password" autocomplete="${register ? "new-password" : "current-password"}" placeholder="${register ? "至少 6 位" : "密码"}" value="${esc(a.password)}" data-auth-field="password" ${busy ? "disabled" : ""}>
+        </div>
+        ${register ? `<div class="field">
+          <label class="field-label" for="auth-password2">确认密码</label>
+          <input class="field-input" id="auth-password2" name="password2" type="password" autocomplete="new-password" placeholder="再次输入密码" value="${esc(a.password2)}" data-auth-field="password2" ${busy ? "disabled" : ""}>
+        </div>` : ""}
+        ${a.error ? `<div class="error-box" role="alert">${icon("alert", 16)}<span>${esc(a.error)}</span></div>` : ""}
+        <button type="submit" class="btn btn-primary btn-lg auth-submit" ${busy ? "disabled" : ""}>${busy ? `<span class="spinner"></span>${register ? "正在创建…" : "正在登录…"}` : (register ? "注册并登录" : "登录")}</button>
+      </form>
+      <div class="auth-hint">${register ? "账号保存在本机数据目录，首个注册的账号为管理员。" : "登录状态保存在当前浏览器，30 天内有效。"}</div>
+    </div>
+  </div>`;
+}
+
+async function submitAuth() {
+  const a = state.auth;
+  if (a.busy) return;
+  const register = a.mode === "register";
+  const username = (a.username || "").trim();
+  const password = a.password || "";
+  if (!username || !password) { a.error = "请输入用户名和密码"; renderView(false); return; }
+  if (register) {
+    if (password.length < 6) { a.error = "密码至少 6 位"; renderView(false); return; }
+    if (password !== (a.password2 || "")) { a.error = "两次输入的密码不一致"; renderView(false); return; }
+  }
+  a.busy = true;
+  a.error = "";
+  renderView(false);
+  try {
+    const res = await api(register ? "/api/auth/register" : "/api/auth/login", {
+      method: "POST", body: { username, password },
+    });
+    a.authenticated = true;
+    a.user = res.user || null;
+    a.hasUsers = true;
+    a.error = "";
+    a.password = "";
+    a.password2 = "";
+    a.busy = false;
+    await init();
+    toast(register ? "账号已创建，欢迎使用" : `欢迎回来，${(res.user && res.user.username) || username}`, "success");
+  } catch (err) {
+    a.busy = false;
+    a.error = err.message || "操作失败";
+    renderView(false);
+    const pw = $id("auth-password");
+    if (pw) pw.focus();
+  }
+}
+
+function resetAppData() {
+  state.ready = false;
+  state.dashboard = null;
+  state.settingsPayload = null;
+  state.form = null;
+  state.taskDetail = null;
+  state.tasks.items = [];
+  state.media.items = [];
+  state.scans = [];
+  state.testResult = null;
+  state.prepareResult = null;
+  resetTranslatorModels();
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  const sheet = $id("sheet-root");
+  if (sheet) sheet.innerHTML = "";
+}
+
+function handleUnauthorized() {
+  if (!state.auth.enabled) return;
+  if (!state.auth.authenticated && !state.ready) return;
+  const wasReady = state.ready;
+  state.auth.authenticated = false;
+  state.auth.user = null;
+  state.auth.busy = false;
+  state.auth.mode = state.auth.hasUsers === false ? "register" : "login";
+  state.auth.error = wasReady ? "登录已过期，请重新登录" : "";
+  state.auth.password = "";
+  state.auth.password2 = "";
+  resetAppData();
+  document.body.classList.add("auth-locked");
+  renderShell();
+  renderView(false);
+}
+
+async function logout() {
+  try { await api("/api/auth/logout", { method: "POST" }); } catch (err) { /* ignore */ }
+  state.auth.authenticated = false;
+  state.auth.user = null;
+  state.auth.error = "";
+  state.auth.busy = false;
+  state.auth.password = "";
+  state.auth.password2 = "";
+  state.auth.mode = state.auth.hasUsers ? "login" : "register";
+  resetAppData();
+  document.body.classList.add("auth-locked");
+  renderShell();
+  renderView(false);
+  toast("已退出登录", "info");
+}
+
+async function changePassword() {
+  if (state.busy.password) return;
+  const oldEl = $id("pw-old"), newEl = $id("pw-new");
+  const oldPw = oldEl ? oldEl.value : "";
+  const newPw = newEl ? newEl.value : "";
+  if (!oldPw || !newPw) { toast("请输入当前密码和新密码", "info"); return; }
+  if (newPw.length < 6) { toast("新密码至少 6 位", "info"); return; }
+  state.busy.password = true;
+  try {
+    await api("/api/auth/password", { method: "POST", body: { old_password: oldPw, new_password: newPw } });
+    if (oldEl) oldEl.value = "";
+    if (newEl) newEl.value = "";
+    toast("密码已更新，其他设备上的登录已失效", "success");
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    state.busy.password = false;
+  }
+}
+
 // ------------------------------------------------------------------ view rendering
 const VIEWS = { overview: viewOverview, tasks: viewTasks, library: viewLibrary, engine: viewEngine, settings: viewSettings };
 
@@ -1219,6 +1555,10 @@ function renderView(preserveScroll = false) {
   const el = $id("view");
   if (!el) return;
   const top = el.scrollTop;
+  if (authLocked()) {
+    el.innerHTML = authGateHtml();
+    return;
+  }
   if (state.loadError && !state.ready) {
     el.innerHTML = `<div class="content-inner"><div class="loading-screen"><div class="empty-icon" style="color:var(--red);background:var(--tint-red)">${icon("alert", 26)}</div><div class="empty-title">无法连接 SubHarbor 服务</div><div class="empty-sub">${esc(state.loadError)}</div><button class="btn btn-primary" data-action="retry-init">${icon("refresh", 15)}重试连接</button></div></div>`;
     return;
@@ -1444,6 +1784,7 @@ async function onRouteChange(isInitial = false) {
     if (view) view.scrollTop = 0;
   }
   renderSheet();
+  if (next.name === "engine") detectTranslatorModels(false);
   // 记录当前签名，避免下一次轮询重复渲染
   if (next.name === "tasks") state.tasksRenderedSig = state.tasks.sig + "|" + JSON.stringify(state.tasks.counts) + "|" + state.busy.scan;
   if (next.name === "library") state.mediaRenderedSig = state.media.sig + "|" + JSON.stringify(state.media.counts) + "|" + state.busy.scan + "|" + (state.scans[0] ? state.scans[0].id : "");
@@ -1632,7 +1973,24 @@ async function saveSettings() {
     state.prepareResult = null;
     state.testResult = null;
     toast("设置已保存", "success");
-    if (state.route.name === "engine") await loadEngines(true, true);
+    const authChanged = typeof res.settings.auth_enabled === "boolean" && res.settings.auth_enabled !== state.auth.enabled;
+    if (authChanged) {
+      try { applyAuthStatus(await api("/api/auth/status")); } catch (err) { /* ignore */ }
+      if (authLocked()) {
+        state.auth.mode = state.auth.hasUsers ? "login" : "register";
+        state.auth.error = "";
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        document.body.classList.add("auth-locked");
+        renderShell();
+        renderView(false);
+        return;
+      }
+      document.body.classList.remove("auth-locked");
+    }
+    if (state.route.name === "engine") {
+      await loadEngines(true, true);
+      detectTranslatorModels(false);
+    }
     await loadDashboard().catch(() => {});
   } catch (err) {
     toast(err.message, "error", 5200);
@@ -1728,6 +2086,11 @@ function applySettingInput(el) {
     if (out) out.textContent = Number(value).toFixed(2);
   }
   updateSaveBar();
+  if (key === "translator_base_url" || key === "translator_backend") {
+    resetTranslatorModels();
+    updateModelDetectBox();
+    debouncedDetectModels();
+  }
 }
 
 function debounce(fn, wait) {
@@ -1850,7 +2213,22 @@ async function handleAction(action, el, event) {
       break;
     case "set":
       setFormValue(key, value);
-      renderView(true);
+      if (key === "translator_backend") {
+        resetTranslatorModels();
+        renderView(true);
+        detectTranslatorModels(false);
+      } else {
+        renderView(true);
+      }
+      break;
+    case "detect-models":
+      await detectTranslatorModels(true);
+      break;
+    case "logout":
+      await logout();
+      break;
+    case "change-password":
+      await changePassword();
       break;
     case "set-text":
       if (key && state.form && !locked(key)) { state.form[key] = value || ""; renderView(true); }
@@ -1893,7 +2271,9 @@ async function handleAction(action, el, event) {
       state.newRoot = "";
       state.prepareResult = null;
       state.testResult = null;
+      resetTranslatorModels();
       renderView(true);
+      detectTranslatorModels(false);
       break;
     }
     case "save-settings":
@@ -1948,6 +2328,7 @@ document.addEventListener("click", async (e) => {
 document.addEventListener("input", (e) => {
   const el = e.target;
   if (!(el instanceof HTMLElement)) return;
+  if (el.matches("[data-auth-field]")) { state.auth[el.dataset.authField] = el.value; return; }
   if (el.matches("[data-test-text]")) { state.testText = el.value; return; }
   if (el.id === "new-root-input") { state.newRoot = el.value; return; }
   if (el.matches("[data-search]")) {
@@ -1962,6 +2343,21 @@ document.addEventListener("input", (e) => {
 document.addEventListener("change", (e) => {
   const el = e.target;
   if (el instanceof HTMLElement && el.matches("[data-setting]")) applySettingInput(el);
+  if (el instanceof HTMLSelectElement && el.dataset.action === "pick-model") {
+    if (el.value && state.form && !locked("translator_model")) {
+      state.form.translator_model = el.value;
+      const input = $id("in-model");
+      if (input) input.value = el.value;
+      updateSaveBar();
+    }
+  }
+});
+
+document.addEventListener("submit", async (e) => {
+  if (e.target instanceof HTMLElement && e.target.id === "auth-form") {
+    e.preventDefault();
+    await submitAuth();
+  }
 });
 
 document.addEventListener("keydown", (e) => {
@@ -2008,12 +2404,36 @@ async function init() {
   state.ready = false;
   state.loadError = null;
   state.form = null;
+  state.testResult = null;
+  state.prepareResult = null;
+  resetTranslatorModels();
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
   renderShell();
   renderView(false);
+  try {
+    const st = await api("/api/auth/status");
+    applyAuthStatus(st);
+  } catch (err) {
+    state.loadError = err.message || "无法连接服务";
+    renderView(false);
+    renderShell();
+    return;
+  }
+  if (authLocked()) {
+    state.auth.mode = state.auth.hasUsers ? "login" : "register";
+    state.auth.error = "";
+    state.auth.busy = false;
+    document.body.classList.add("auth-locked");
+    renderShell();
+    renderView(false);
+    return;
+  }
+  document.body.classList.remove("auth-locked");
   try {
     await Promise.all([loadDashboard(), loadSettings()]);
     state.ready = true;
   } catch (err) {
+    if (err.unauthorized) return;
     state.loadError = err.message || "无法连接服务";
     renderView(false);
     renderShell();

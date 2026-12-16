@@ -174,6 +174,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "translator_batch_chars": 200,
     "task_max_attempts": 3,
     "max_concurrent_tasks": 1,
+    "auth_enabled": False,
 }
 
 
