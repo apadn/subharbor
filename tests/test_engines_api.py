@@ -17,6 +17,7 @@ from app.engines.whisper import (
     clear_model_cache,
     is_model_present,
     prepare_whisper,
+    resolve_local_model,
     whisper_status,
 )
 
@@ -163,7 +164,58 @@ def test_model_presence_detection(tmp_path):
     (local / "snapshot").mkdir(parents=True)
     (local / "snapshot" / "model.bin").write_bytes(b"x")
     assert is_model_present(make_cfg(tmp_path, model=str(local))) is True
+    assert resolve_local_model(make_cfg(tmp_path, model=str(local))) == local / "snapshot"
     assert is_model_present(make_cfg(tmp_path, model=str(tmp_path / "nope"))) is False
+
+
+def test_manual_model_dir_under_download_root_is_detected(tmp_path):
+    cfg = make_cfg(tmp_path, model="small")
+    root = tmp_path / "models"
+    manual = root / "faster-whisper-small"
+    manual.mkdir(parents=True)
+    assert is_model_present(cfg) is False
+    (manual / "config.json").write_text("{}", encoding="utf-8")
+    assert is_model_present(cfg) is False
+    (manual / "model.bin").write_bytes(b"x")
+    assert is_model_present(cfg) is True
+    assert resolve_local_model(cfg) == manual
+    # 默认模型目录下直接以模型名命名的目录也识别
+    assert is_model_present(make_cfg(tmp_path, model="base")) is False
+    (root / "base").mkdir()
+    (root / "base" / "model.bin").write_bytes(b"x")
+    assert resolve_local_model(make_cfg(tmp_path, model="base")) == root / "base"
+    # 完整仓库名同样落到 faster-whisper-<模型名> 目录
+    assert resolve_local_model(make_cfg(tmp_path, model="Systran/faster-whisper-small")) == manual
+
+
+def test_engine_loads_resolved_manual_dir(tmp_path, fake_whisper):
+    cfg = make_cfg(tmp_path, model="small")
+    manual = tmp_path / "models" / "faster-whisper-small"
+    manual.mkdir(parents=True)
+    (manual / "model.bin").write_bytes(b"x")
+    WhisperEngine(cfg).ensure_loaded()
+    assert FakeWhisperModel.init_kwargs[-1]["model"] == str(manual)
+
+
+def test_status_detail_explains_missing_model(tmp_path):
+    from app.config import Settings
+
+    data_dir = tmp_path / "data"
+    settings = Settings(whisper_model="small", whisper_model_dir=str(tmp_path / "models"))
+    status = whisper_status(settings, str(data_dir))
+    assert status["present"] is False
+    assert "已查找" in status["detail"] and "faster-whisper-small" in status["detail"]
+    # 目录存在但缺少 model.bin
+    (tmp_path / "models" / "faster-whisper-small").mkdir(parents=True)
+    status = whisper_status(settings, str(data_dir))
+    assert status["present"] is False
+    assert "缺少可读的 model.bin" in status["detail"]
+    # 放入 model.bin 后转为就绪
+    (tmp_path / "models" / "faster-whisper-small" / "model.bin").write_bytes(b"x")
+    status = whisper_status(settings, str(data_dir))
+    assert status["present"] is True
+    assert status["detail"] == ""
+    assert status["model_path"] == str(tmp_path / "models" / "faster-whisper-small")
 
 
 def test_prepare_status_and_unload(tmp_path, fake_whisper):

@@ -319,7 +319,7 @@ function sidebarHtml() {
     return `<a class="side-item ${active ? "active" : ""}" href="${item.hash}" ${active ? 'aria-current="page"' : ""}>${icon(item.icon, 18)}<span class="side-item-label">${item.label}</span>${badge}</a>`;
   }).join("");
   const eng = sideEngineSummary();
-  const version = (state.dashboard && state.dashboard.version) || "1.1.0";
+  const version = (state.dashboard && state.dashboard.version) || "1.1.1";
   const user = state.auth.enabled && state.auth.authenticated ? state.auth.user : null;
   const account = user
     ? `<div class="side-account">
@@ -1012,7 +1012,7 @@ function whisperDownloadLinks(model, modelDir) {
   if (!repo) return "";
   const safe = esc(repo);
   const base = `${modelDir.replace(/\/+$/, "")}/faster-whisper-${esc(model)}`;
-  const hint = String(model).includes("/") ? "" : `<br>下载后把仓库内全部文件放到 <code>${base}</code>，再把环境变量 <code>SUBHARBOR_WHISPER_MODEL=${base}</code> 加入 compose 并重启容器。`;
+  const hint = String(model).includes("/") ? "" : `<br>下载后把仓库内全部文件放到 <code>${base}</code>，刷新页面即可识别并加载。`;
   return `<span class="download-links">手动下载：<a href="https://hf-mirror.com/${safe}" target="_blank" rel="noopener noreferrer">hf-mirror.com/${safe}</a> · <a href="https://huggingface.co/${safe}" target="_blank" rel="noopener noreferrer">huggingface.co/${safe}</a>${hint}</span>`;
 }
 
@@ -1040,7 +1040,7 @@ function viewEngine() {
       whisperNote = `<div class="engine-note">${icon("info", 16)}<div><b>模型 ${esc(w.model)} 已下载，尚未加载到内存。</b> 开始处理任务时会自动加载。<br><span class="field-hint">模型目录：<code>${esc(modelDir)}</code></span></div></div>`;
       whisperAction = `<button class="btn btn-sm btn-tinted" data-action="prepare-whisper" ${preparing ? "disabled" : ""}>${preparing ? '<span class="spinner"></span>正在加载…' : icon("bolt", 14) + "立即加载"}</button>`;
     } else {
-      whisperNote = `<div class="engine-note warn">${icon("alert", 16)}<div><b>模型 ${esc(w.model)} 尚未下载。</b> 首次加载会从 Hugging Face 下载 CTranslate2 量化模型${w.approx_download_mb ? `（约 ${w.approx_download_mb} MB）` : ""}到 <code>${esc(modelDir)}</code>，之后即可完全离线运行。${w.local_only ? " 当前已开启「仅使用本地模型」，请先手动放置模型文件或暂时关闭该选项。" : ""}${whisperDownloadLinks(w.model, modelDir)}</div></div>`;
+      whisperNote = `<div class="engine-note warn">${icon("alert", 16)}<div><b>模型 ${esc(w.model)} 尚未下载。</b> 首次加载会从 Hugging Face 下载 CTranslate2 量化模型${w.approx_download_mb ? `（约 ${w.approx_download_mb} MB）` : ""}到 <code>${esc(modelDir)}</code>，之后即可完全离线运行。${w.local_only ? " 当前已开启「仅使用本地模型」，请先手动放置模型文件或暂时关闭该选项。" : ""}${w.detail ? `<br><span class="field-hint">${esc(w.detail)}</span>` : ""}${whisperDownloadLinks(w.model, modelDir)}</div></div>`;
       whisperAction = `<button class="btn btn-sm btn-primary" data-action="prepare-whisper" ${preparing ? "disabled" : ""}>${preparing ? '<span class="spinner"></span>正在下载并加载…' : icon("download", 14) + "下载并加载模型"}</button>`;
     }
   }
@@ -1187,7 +1187,7 @@ function viewSettings() {
   const f = state.form;
   if (!f) return loadingBlock("正在加载设置…");
   const res = (state.settingsPayload && state.settingsPayload.resolved) || {};
-  const version = (state.dashboard && state.dashboard.version) || "1.1.0";
+  const version = (state.dashboard && state.dashboard.version) || "1.1.1";
   const rootsLocked = locked("media_roots");
   const roots = f.media_roots || [];
   const rootsHtml = roots.length

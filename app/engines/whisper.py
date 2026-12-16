@@ -77,14 +77,93 @@ def _model_marker_files(cfg: WhisperConfig) -> list[Path]:
     return [p for p in base.glob("*/model.bin") if p.is_file()]
 
 
+def _model_bin_in(directory: Path) -> Path | None:
+    """目录本身或下一层子目录里存在 model.bin 时返回其路径。"""
+    try:
+        direct = directory / "model.bin"
+        if direct.is_file():
+            return direct
+        for nested in directory.glob("*/model.bin"):
+            if nested.is_file():
+                return nested
+    except OSError:
+        return None
+    return None
+
+
+def _local_model_candidates(cfg: WhisperConfig) -> list[Path]:
+    """手动放置模型时依次查找的目录：配置值本身、模型目录下的 <模型名> 与 faster-whisper-<模型名>。"""
+    model = cfg.model.strip()
+    root = Path(cfg.download_root)
+    base = model.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    candidates: list[Path] = []
+
+    def add(path: Path) -> None:
+        if path not in candidates:
+            candidates.append(path)
+
+    add(Path(model))
+    if base:
+        add(root / base)
+        if not base.startswith("faster-whisper-"):
+            add(root / f"faster-whisper-{base}")
+    return candidates
+
+
+def resolve_local_model(cfg: WhisperConfig) -> Path | None:
+    """返回本地模型目录（model.bin 所在目录）；未找到时为 None。"""
+    for cand in _local_model_candidates(cfg):
+        bin_path = _model_bin_in(cand)
+        if bin_path is not None:
+            return bin_path.parent
+    return None
+
+
 def is_model_present(cfg: WhisperConfig) -> bool:
-    local_dir = Path(cfg.model)
-    if local_dir.is_dir():
-        if (local_dir / "model.bin").is_file():
-            return True
-        if list(local_dir.glob("*/model.bin")):
-            return True
+    if resolve_local_model(cfg) is not None:
+        return True
     return bool(_model_marker_files(cfg))
+
+
+def _missing_detail(cfg: WhisperConfig) -> str:
+    """模型缺失时给出已查找的目录或权限问题说明。"""
+    notes: list[str] = []
+    checked: list[str] = []
+    for cand in _local_model_candidates(cfg):
+        if not cand.is_absolute():
+            continue
+        checked.append(str(cand))
+        try:
+            st = cand.stat()
+        except FileNotFoundError:
+            continue
+        except PermissionError:
+            notes.append(f"无权访问目录 {cand}（容器用户 UID 10001 需要读取权限）")
+            continue
+        except OSError:
+            continue
+        if not os.path.isdir(cand):
+            continue
+        bin_path = cand / "model.bin"
+        try:
+            if bin_path.is_file() and not os.access(bin_path, os.R_OK):
+                notes.append(f"文件 {bin_path} 不可读（容器用户 UID 10001 需要读取权限）")
+                continue
+        except OSError:
+            pass
+        nested = False
+        if os.access(cand, os.R_OK | os.X_OK):
+            try:
+                nested = bool(list(cand.glob("*/model.bin")))
+            except OSError:
+                nested = False
+        if not nested:
+            notes.append(f"目录 {cand} 存在，但缺少可读的 model.bin")
+    if notes:
+        return "；".join(dict.fromkeys(notes))
+    if checked:
+        return "已查找：" + "、".join(checked)
+    return ""
 
 
 def is_model_loaded(cfg: WhisperConfig) -> bool:
@@ -125,11 +204,13 @@ class WhisperEngine(Transcriber):
                     f"本地模式已开启，但模型 {self.cfg.model} 尚未下载到 {self.cfg.download_root}"
                 )
             os.makedirs(self.cfg.download_root, exist_ok=True)
-            log.info("加载 Whisper 模型 %s (%s/%s, threads=%s)", self.cfg.model, self.cfg.device, self.cfg.compute_type, self.cfg.cpu_threads)
+            local_dir = resolve_local_model(self.cfg)
+            model_ref = str(local_dir) if local_dir is not None else self.cfg.model
+            log.info("加载 Whisper 模型 %s (%s/%s, threads=%s)", model_ref, self.cfg.device, self.cfg.compute_type, self.cfg.cpu_threads)
             started = time.monotonic()
             try:
                 model = WhisperModel(
-                    self.cfg.model,
+                    model_ref,
                     device=self.cfg.device,
                     compute_type=self.cfg.compute_type,
                     cpu_threads=self.cfg.cpu_threads,
@@ -141,7 +222,7 @@ class WhisperEngine(Transcriber):
                 if self.cfg.local_only:
                     raise
                 model = WhisperModel(
-                    self.cfg.model,
+                    model_ref,
                     device=self.cfg.device,
                     compute_type=self.cfg.compute_type,
                     cpu_threads=self.cfg.cpu_threads,
@@ -209,7 +290,8 @@ class WhisperEngine(Transcriber):
 
 def whisper_status(settings: Settings, data_dir: str) -> dict[str, Any]:
     cfg = config_from_settings(settings, data_dir)
-    present = is_model_present(cfg)
+    local_dir = resolve_local_model(cfg)
+    present = local_dir is not None or bool(_model_marker_files(cfg))
     return {
         "model": cfg.model,
         "device": cfg.device,
@@ -219,9 +301,11 @@ def whisper_status(settings: Settings, data_dir: str) -> dict[str, Any]:
         "vad": cfg.vad,
         "language": cfg.language,
         "model_dir": cfg.download_root,
+        "model_path": str(local_dir) if local_dir is not None else "",
         "local_only": cfg.local_only,
         "present": present,
         "loaded": is_model_loaded(cfg),
+        "detail": "" if present else _missing_detail(cfg),
         "approx_download_mb": MODEL_DOWNLOAD_MB.get(cfg.model),
     }
 
