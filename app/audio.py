@@ -8,7 +8,7 @@ import re
 import subprocess
 import time
 import wave
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -17,6 +17,25 @@ from .config import ffmpeg_bin
 DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)")
 AUDIO_STREAM_RE = re.compile(r"Stream #\d+:\d+[^\n]*?:\s*Audio:", re.I)
 VIDEO_STREAM_RE = re.compile(r"Stream #\d+:\d+[^\n]*?:\s*Video:", re.I)
+STREAM_LINE_RE = re.compile(
+    r"^\s*Stream #\d+:(\d+)(?:\[[^\]]*\])?(?:\(([^)]*)\))?:\s*([A-Za-z]+):\s*(.+?)\s*$"
+)
+STREAM_TITLE_RE = re.compile(r"^\s*(?:title|LANGUAGE|language)\s*:\s*(.*?)\s*$")
+
+# 文本类字幕编码，可抽样读取内容判断中文；图形字幕（PGS/VobSub）无法直接转文本
+TEXT_SUBTITLE_CODECS = {
+    "subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text", "microdvd",
+    "subviewer", "subviewer1", "sami", "jacosub", "mpl2", "pjs", "realtext", "stl", "vplayer", "lrc",
+}
+CHINESE_LANG_CODES = {
+    "zh", "zho", "chi", "chs", "cht", "cn", "sc", "tc", "cmn", "yue",
+    "zh-cn", "zh-tw", "zh-hk", "zh-sg", "zh-hans", "zh-hant", "zh-hans-cn", "zh-hant-tw",
+}
+CHINESE_TITLE_RE = re.compile(
+    r"中文|中字|简中|繁中|简体|繁体|简英|繁英|中英|双语|简体中文|繁体中文|"
+    r"chs|cht|chi|zho|chinese|mandarin|cantonese",
+    re.I,
+)
 
 
 class AudioError(Exception):
@@ -32,11 +51,22 @@ class AudioAborted(AudioError):
 
 
 @dataclass
+class SubtitleTrack:
+    """媒体容器内嵌的字幕轨道（index 为该轨道在全部字幕轨中的序号）。"""
+
+    index: int
+    codec: str
+    language: str = ""
+    title: str = ""
+
+
+@dataclass
 class MediaInfo:
     duration: float
     has_audio: bool
     has_video: bool
     audio_streams: int
+    subtitle_streams: list[SubtitleTrack] = field(default_factory=list)
 
 
 def _flags() -> int:
@@ -68,7 +98,83 @@ def parse_media_info(stderr_text: str) -> MediaInfo:
         duration = hours * 3600 + minutes * 60 + seconds
     audio_streams = len(AUDIO_STREAM_RE.findall(stderr_text))
     has_video = bool(VIDEO_STREAM_RE.search(stderr_text))
-    return MediaInfo(duration=duration, has_audio=audio_streams > 0, has_video=has_video, audio_streams=audio_streams)
+    return MediaInfo(
+        duration=duration, has_audio=audio_streams > 0, has_video=has_video,
+        audio_streams=audio_streams, subtitle_streams=parse_subtitle_streams(stderr_text),
+    )
+
+
+def parse_subtitle_streams(stderr_text: str) -> list[SubtitleTrack]:
+    """从 `ffmpeg -i` 输出解析内嵌字幕轨道及其语言/标题元数据。"""
+    tracks: list[SubtitleTrack] = []
+    current: SubtitleTrack | None = None
+    for line in stderr_text.splitlines():
+        m = STREAM_LINE_RE.match(line)
+        if m:
+            current = None
+            kind = m.group(3).lower()
+            if kind == "subtitle":
+                codec = m.group(4).split()[0].lower() if m.group(4).strip() else ""
+                current = SubtitleTrack(
+                    index=len(tracks), codec=codec, language=(m.group(2) or "").strip(),
+                )
+                tracks.append(current)
+            continue
+        if current is not None:
+            t = STREAM_TITLE_RE.match(line)
+            if t:
+                keyword = line.strip().split(":", 1)[0].strip().lower()
+                if keyword == "title":
+                    current.title = t.group(1)
+                elif keyword == "language" and not current.language:
+                    current.language = t.group(1)
+    return tracks
+
+
+def subtitle_track_is_chinese(track: SubtitleTrack) -> bool:
+    code = (track.language or "").strip().lower().replace("_", "-")
+    if code in CHINESE_LANG_CODES or code.startswith("zh-"):
+        return True
+    return bool(track.title and CHINESE_TITLE_RE.search(track.title))
+
+
+def _sample_subtitle_is_chinese(path: str, rel_index: int, *, timeout: float = 8.0) -> bool:
+    """抽取文本字幕轨道前段做中文占比判定（用于未标注语言的轨道）。"""
+    from .languages import decode_subtitle_bytes, text_is_chinese
+
+    cmd = [
+        ffmpeg_bin(), "-v", "error", "-nostdin", "-i", str(path),
+        "-map", f"0:s:{rel_index}", "-f", "srt", "-",
+    ]
+    try:
+        cp = subprocess.run(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=timeout, creationflags=_flags(),
+        )
+    except (OSError, subprocess.SubprocessError, subprocess.TimeoutExpired):
+        return False
+    raw = (cp.stdout or b"")[:262144]
+    if not raw:
+        return False
+    return text_is_chinese(decode_subtitle_bytes(raw))
+
+
+def has_embedded_chinese_subtitle(path: str) -> bool:
+    """判断视频容器是否内嵌中文字幕轨道。"""
+    try:
+        info = probe_media(path)
+    except AudioError:
+        return False
+    tracks = info.subtitle_streams
+    if not tracks:
+        return False
+    if any(subtitle_track_is_chinese(t) for t in tracks):
+        return True
+    for t in tracks:
+        if t.codec in TEXT_SUBTITLE_CODECS and (not t.language or t.language.strip().lower() == "und"):
+            if _sample_subtitle_is_chinese(path, t.index):
+                return True
+    return False
 
 
 def probe_media(path: str) -> MediaInfo:

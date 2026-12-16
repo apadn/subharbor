@@ -9,10 +9,13 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from app.audio import (  # noqa: E402
+    SubtitleTrack, parse_media_info, parse_subtitle_streams, subtitle_track_is_chinese,
+)
 from app.config import Settings  # noqa: E402
 from app.languages import (  # noqa: E402
-    cjk_ratio, decode_subtitle_bytes, find_chinese_subtitle, subtitle_file_is_chinese,
-    subtitle_rest_is_chinese, text_is_chinese,
+    cjk_ratio, decode_subtitle_bytes, find_chinese_subtitle, find_video_chinese_subtitle,
+    subtitle_file_is_chinese, subtitle_rest_is_chinese, text_is_chinese,
 )
 from app.subtitle import (  # noqa: E402
     Segment, build_srt, clean_line, format_timestamp, strip_translation_noise,
@@ -23,7 +26,8 @@ class TestChineseSubtitleDetection:
     def test_tagged_chinese_subtitles(self):
         settings = Settings()
         for name in ["movie.zh.srt", "movie.chs.srt", "movie.chi.ass", "movie.zh-CN.srt",
-                     "movie.zh_CN.srt", "movie.zh-Hans.vtt", "movie.chs&eng.srt", "movie.简体.srt"]:
+                     "movie.zh_CN.srt", "movie.zh-Hans.vtt", "movie.chs&eng.srt", "movie.简体.srt",
+                     "movie.简体中文.srt", "movie.中英双语.ass", "movie.zh-Hans-CN.srt"]:
             names = ["movie.mkv", name]
             found = find_chinese_subtitle("/tmp", "movie", names, settings)
             assert found is not None, name
@@ -89,6 +93,64 @@ class TestChineseSubtitleDetection:
         assert decode_subtitle_bytes("你好".encode("utf-8-sig")) == "你好"
         assert decode_subtitle_bytes("你好".encode("utf-16")) == "你好"
         assert decode_subtitle_bytes("你好".encode("gb18030")) == "你好"
+
+    def test_case_insensitive_name_and_subs_folder(self, tmp_path):
+        settings = Settings()
+        video = tmp_path / "Movie.mkv"
+        video.write_bytes(b"x")
+        (tmp_path / "Subs").mkdir()
+        (tmp_path / "Subs" / "movie.chs.srt").write_text(
+            "1\n00:00:01,000 --> 00:00:02,000\n中文字幕\n", encoding="utf-8",
+        )
+        found = find_video_chinese_subtitle(str(video), settings)
+        assert found is not None and found[1] == "tagged"
+        assert Path(found[0]).name == "movie.chs.srt" and Path(found[0]).parent.name == "Subs"
+
+    def test_case_insensitive_stem_same_dir(self, tmp_path):
+        settings = Settings()
+        (tmp_path / "movie.CHS.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\n中文字幕\n", encoding="utf-8")
+        found = find_chinese_subtitle(str(tmp_path), "Movie", ["Movie.mkv", "movie.CHS.srt"], settings)
+        assert found is not None and found[1] == "tagged"
+
+
+class TestEmbeddedSubtitleParsing:
+    SAMPLE = (
+        "Input #0, matroska,webm, from 'sample.mkv':\n"
+        "  Stream #0:0: Video: h264, yuv420p, 64x64, 25 fps\n"
+        "      Metadata:\n"
+        "        title           : Main\n"
+        "  Stream #0:1(chi): Subtitle: subrip (srt) (default)\n"
+        "      Metadata:\n"
+        "        title           : 简体中文\n"
+        "  Stream #0:2(eng): Subtitle: subrip (srt)\n"
+        "      Metadata:\n"
+        "        title           : English\n"
+    )
+
+    def test_parse_subtitle_streams(self):
+        info = parse_media_info(self.SAMPLE)
+        assert info.has_audio is False and info.has_video is True
+        titles = [(t.index, t.codec, t.language, t.title) for t in info.subtitle_streams]
+        assert titles == [
+            (0, "subrip", "chi", "简体中文"),
+            (1, "subrip", "eng", "English"),
+        ]
+
+    def test_track_language_or_title_detection(self):
+        assert subtitle_track_is_chinese(SubtitleTrack(0, "subrip", "chi", ""))
+        assert subtitle_track_is_chinese(SubtitleTrack(0, "ass", "zh-CN", ""))
+        assert subtitle_track_is_chinese(SubtitleTrack(0, "subrip", "und", "简体中文"))
+        assert subtitle_track_is_chinese(SubtitleTrack(0, "hdmv_pgs_subtitle", "zho", ""))
+        assert not subtitle_track_is_chinese(SubtitleTrack(0, "subrip", "eng", "English"))
+        assert not subtitle_track_is_chinese(SubtitleTrack(0, "subrip", "und", "Forced Narrative"))
+
+    def test_parse_handles_missing_language_and_brackets(self):
+        text = (
+            "  Stream #0:2[0x3](und): Subtitle: ass (default)\n"
+            "  Stream #0:3(jpn): Audio: aac, 48000 Hz\n"
+        )
+        tracks = parse_subtitle_streams(text)
+        assert len(tracks) == 1 and tracks[0].codec == "ass" and tracks[0].language == "und"
 
 
 class TestSrtBuilding:

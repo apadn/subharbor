@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS media (
     status TEXT NOT NULL DEFAULT 'missing',
     subtitle_path TEXT NOT NULL DEFAULT '',
     subtitle_kind TEXT NOT NULL DEFAULT '',
+    embedded_probe TEXT NOT NULL DEFAULT '',
     task_id INTEGER,
     first_seen REAL NOT NULL,
     last_seen REAL NOT NULL
@@ -135,12 +136,20 @@ def connect(db_path: str) -> sqlite3.Connection:
     return conn
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """为旧数据库补齐新增列。"""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(media)")}
+    if "embedded_probe" not in columns:
+        conn.execute("ALTER TABLE media ADD COLUMN embedded_probe TEXT NOT NULL DEFAULT ''")
+
+
 def init_db(db_path: str) -> None:
     conn = connect(db_path)
     try:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.executescript(SCHEMA)
+        _migrate(conn)
         conn.commit()
     finally:
         conn.close()

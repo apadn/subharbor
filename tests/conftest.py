@@ -108,6 +108,7 @@ class FakeState:
     durations: dict[str, float] = field(default_factory=dict)
     no_audio_names: set[str] = field(default_factory=set)
     corrupt_names: set[str] = field(default_factory=set)
+    embedded_zh_names: set[str] = field(default_factory=set)
     transcribe_calls: list[str] = field(default_factory=list)
     translate_calls: list[list[str]] = field(default_factory=list)
     probe_calls: list[str] = field(default_factory=list)
@@ -190,6 +191,10 @@ def env(tmp_path, monkeypatch) -> Env:
     monkeypatch.setattr(pipeline, "build_translator", lambda settings: FakeTranslator(fake))
     monkeypatch.setattr(pipeline.audio, "probe_media", _fake_probe(fake))
     monkeypatch.setattr(pipeline.audio, "extract_audio", _fake_extract(fake))
+    monkeypatch.setattr(
+        pipeline.audio, "has_embedded_chinese_subtitle",
+        lambda path: os.path.basename(path) in fake.embedded_zh_names,
+    )
     return Env(ctx=ctx, data_dir=data_dir, media=media, fake=fake)
 
 

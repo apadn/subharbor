@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import audio, db
 from .engines import TranslationFormatError, TranslatorError, build_transcriber, build_translator
-from .languages import subtitle_file_is_chinese
+from .languages import find_video_chinese_subtitle, subtitle_file_is_chinese
 from .subtitle import Segment, build_srt, clean_line
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -196,9 +196,23 @@ class RunControl:
 
 
 # --------------------------------------------------------------------------- pipeline
+def _skip_translate_for_chinese_source(settings, language: str) -> bool:
+    """原始语音已是中文且目标为简体中文时无需再翻译。"""
+    lang = (language or "").strip().lower()
+    return lang.startswith("zh") and settings.translate_target == "简体中文"
+
+
 class SubtitlePipeline:
     def __init__(self, ctx: "AppContext"):
         self.ctx = ctx
+
+    def _existing_chinese_subtitle(self, video: str, settings) -> tuple[str, str] | None:
+        hit = find_video_chinese_subtitle(video, settings)
+        if hit is not None:
+            return hit
+        if audio.has_embedded_chinese_subtitle(video):
+            return "", "embedded"
+        return None
 
     # ------------------------------------------------------------------ entry
     def run(self, task: dict[str, Any], stop_event: threading.Event | None = None) -> None:
@@ -234,6 +248,10 @@ class SubtitlePipeline:
         task_id = int(task["id"])
         video = task["video_path"]
         name = os.path.basename(video)
+        existing = self._existing_chinese_subtitle(video, settings)
+        if existing is not None:
+            self._finish_skipped(task, existing[0], existing[1])
+            return
         work_dir.mkdir(parents=True, exist_ok=True)
 
         def check_alive() -> None:
@@ -358,10 +376,18 @@ class SubtitlePipeline:
             message=f"识别完成，共 {n} 条字幕",
         )
 
+        # 转写期间外部可能补上了中文字幕，翻译前再检查一次
+        existing = self._existing_chinese_subtitle(video, settings)
+        if existing is not None:
+            self._finish_skipped(task, existing[0], existing[1])
+            return
+
         # ---------------- 5. 翻译 ----------------
         translations: list[str | None] = [None] * n
         if settings.translator_backend == "none":
             self._update(task_id, stage="translate", progress=0.90, segments_translated=n, message="未启用翻译，使用识别原文")
+        elif _skip_translate_for_chinese_source(settings, state["language"]):
+            self._update(task_id, stage="translate", progress=0.90, segments_translated=n, message="识别语言为中文，跳过翻译")
         else:
             translations = self._translate_all(task, settings, control, work_dir, segments)
 
@@ -558,6 +584,28 @@ class SubtitlePipeline:
                 "UPDATE media SET status = ? WHERE path = ? AND status != 'has_zh'",
                 (status, video_path),
             )
+
+    def _finish_skipped(self, task: dict[str, Any], subtitle_path: str, subtitle_kind: str) -> None:
+        """发现已有中文字幕（外挂或内嵌），跳过任务并同步媒体状态。"""
+        task_id = int(task["id"])
+        now = time.time()
+        name = os.path.basename(task["video_path"])
+        try:
+            self._update(
+                task_id, status="canceled", message="已存在中文字幕，已跳过", error="",
+                cancel_requested=0, finished_at=now, updated_at=now,
+            )
+            with db.session(self.ctx.db_path) as conn:
+                conn.execute(
+                    "UPDATE media SET status = 'has_zh', subtitle_path = ?, subtitle_kind = ?, "
+                    "task_id = ?, last_seen = ? WHERE path = ?",
+                    (subtitle_path, subtitle_kind, task_id, now, task["video_path"]),
+                )
+            db.add_event(
+                self.ctx.db_path, f"已跳过：{name}（已有中文字幕）", kind="task", task_id=task_id,
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("记录跳过状态失败")
 
     def _finish_cancelled(self, task: dict[str, Any]) -> None:
         task_id = int(task["id"])

@@ -19,8 +19,10 @@ OTHER_LETTER_RE = re.compile(
 CHINESE_TAGS = {
     "zh", "zho", "chi", "chs", "cht", "cn", "sc", "tc", "chinese",
     "zh-cn", "zh-tw", "zh-hk", "zh-sg", "zh-hans", "zh-hant",
-    "zh-cn-hans", "zh-tw-hant", "中文", "简体", "繁体", "简中", "繁中", "简", "繁",
-    "chs&eng", "zh&en", "zh&eng",
+    "zh-cn-hans", "zh-tw-hant", "zh-hans-cn", "zh-hant-tw", "mandarin", "cmn", "yue",
+    "中文", "中字", "中文字幕", "简体", "繁体", "简中", "繁中", "简体中文", "繁体中文",
+    "简", "繁", "简英", "繁英", "中英", "中英双语", "双语",
+    "chs&eng", "zh&en", "zh&eng", "chs&en",
 }
 # 明确表示非中文的语言标签：命中这些就不再读文件内容
 NON_CHINESE_TAGS = {
@@ -93,7 +95,7 @@ def subtitle_file_is_chinese(path: str | os.PathLike, threshold: float = 0.15) -
     """读取字幕文件头部判断是否为中文。读取失败按否处理。"""
     try:
         with open(path, "rb") as fh:
-            raw = fh.read(131072)
+            raw = fh.read(262144)
     except OSError:
         return False
     if not raw:
@@ -147,21 +149,22 @@ def find_chinese_subtitle(
 
     candidate_names 为该目录下全部文件名。返回 (字幕路径, 判定方式 tagged|content)。
     """
-    prefix = stem + "."
+    prefix = (stem + ".").casefold()
     sub_exts = settings.subtitle_extensions
     tagged: list[str] = []
     untagged: list[str] = []
 
     for name in sorted(candidate_names):
-        if name == stem or not name.startswith(prefix):
+        folded = name.casefold()
+        if name == stem or not folded.startswith(prefix):
             continue
         if name.lower() == (stem + settings.output_suffix).lower():
             # 我们自己生成的文件天然是中文，仍然按正常规则参与判定
             pass
-        ext = os.path.splitext(name)[1].lower()
-        if ext not in sub_exts:
+        name_ext = os.path.splitext(name)[1].lower()
+        if name_ext not in sub_exts:
             continue
-        rest = name[len(stem) + 1: len(name) - len(ext)]
+        rest = name[len(stem) + 1: len(name) - len(name_ext)]
         is_zh, has_tag = subtitle_rest_is_chinese(rest)
         if is_zh:
             tagged.append(name)
@@ -184,11 +187,34 @@ def find_chinese_subtitle(
     return None
 
 
-def list_zh_subtitle_for_video(video_path: str, settings: Settings) -> tuple[str, str] | None:
-    directory = os.path.dirname(video_path)
-    stem = Path(video_path).stem
+SUBTITLE_SUBDIRS = ("Subs", "Sub", "Subtitles", "Subtitle", "subs", "subtitles", "sub")
+
+
+def find_video_chinese_subtitle(video_path: str, settings: Settings) -> tuple[str, str] | None:
+    """在视频同目录及常见字幕子目录中查找中文字幕。"""
+    video = Path(video_path)
+    directory = os.path.dirname(video_path) or "."
+    stem = video.stem
     try:
         names = os.listdir(directory)
     except OSError:
-        return None
-    return find_chinese_subtitle(directory, stem, names, settings)
+        names = []
+    hit = find_chinese_subtitle(directory, stem, names, settings)
+    if hit is not None:
+        return hit
+    for sub in SUBTITLE_SUBDIRS:
+        subdir = os.path.join(directory, sub)
+        if not os.path.isdir(subdir):
+            continue
+        try:
+            sub_names = os.listdir(subdir)
+        except OSError:
+            continue
+        hit = find_chinese_subtitle(subdir, stem, sub_names, settings)
+        if hit is not None:
+            return hit
+    return None
+
+
+def list_zh_subtitle_for_video(video_path: str, settings: Settings) -> tuple[str, str] | None:
+    return find_video_chinese_subtitle(video_path, settings)

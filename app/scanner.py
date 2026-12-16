@@ -9,9 +9,9 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import db
+from . import audio, db
 from .config import Settings
-from .languages import find_chinese_subtitle
+from .languages import find_video_chinese_subtitle
 
 if TYPE_CHECKING:  # pragma: no cover
     from .context import AppContext
@@ -265,9 +265,30 @@ class LibraryScanner:
                 seen.add(norm)
                 counts["videos_found"] += 1
                 stem = os.path.splitext(name)[0]
-                zh = find_chinese_subtitle(dirpath, stem, filenames, settings)
+                fp = fingerprint_of(st.st_size, st.st_mtime_ns)
+                zh = find_video_chinese_subtitle(full, settings)
+                probe_fp = ""
+                if zh is None:
+                    probe_row = conn.execute(
+                        "SELECT status, subtitle_kind, fingerprint, embedded_probe FROM media WHERE path = ?",
+                        (norm,),
+                    ).fetchone()
+                    if (
+                        probe_row is not None
+                        and probe_row["fingerprint"] == fp
+                        and probe_row["embedded_probe"] == fp
+                    ):
+                        probe_fp = fp
+                        if probe_row["status"] == "has_zh" and probe_row["subtitle_kind"] == "embedded":
+                            zh = ("", "embedded")
+                    else:
+                        if audio.has_embedded_chinese_subtitle(full):
+                            zh = ("", "embedded")
+                        probe_fp = fp
                 try:
-                    self._process_video(conn, norm, stem, st, zh, root, settings, counts)
+                    self._process_video(
+                        conn, norm, stem, st, zh, root, settings, counts, probe_fp=probe_fp
+                    )
                 except Exception as exc:  # noqa: BLE001
                     log.exception("处理媒体记录失败：%s", full)
                     errors.append(f"处理 {name} 失败：{exc}")
@@ -283,6 +304,7 @@ class LibraryScanner:
         root: str,
         settings: Settings,
         counts: dict[str, int],
+        probe_fp: str = "",
     ) -> None:
         now = time.time()
         fp = fingerprint_of(st.st_size, st.st_mtime_ns)
@@ -297,12 +319,12 @@ class LibraryScanner:
             status = "has_zh" if zh else "missing"
             cur = conn.execute(
                 "INSERT INTO media (path, root, rel_path, dir, stem, ext, size, mtime_ns, fingerprint, "
-                "status, subtitle_path, subtitle_kind, first_seen, last_seen) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "status, subtitle_path, subtitle_kind, embedded_probe, first_seen, last_seen) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     path, root, os.path.relpath(path, root), os.path.dirname(path), stem,
                     os.path.splitext(path)[1].lower(), st.st_size, st.st_mtime_ns, fp,
-                    status, zh_path, zh_kind, now, now,
+                    status, zh_path, zh_kind, probe_fp, now, now,
                 ),
             )
             media_id = int(cur.lastrowid)
@@ -330,7 +352,10 @@ class LibraryScanner:
         changed = row["fingerprint"] != fp
 
         if row["status"] == "ignored" and not changed:
-            conn.execute("UPDATE media SET last_seen = ? WHERE id = ?", (now, media_id))
+            conn.execute(
+                "UPDATE media SET last_seen = ?, embedded_probe = ? WHERE id = ?",
+                (now, probe_fp or row["embedded_probe"], media_id),
+            )
             counts["ignored"] += 1
             return
 
@@ -338,10 +363,11 @@ class LibraryScanner:
             counts["changed"] += 1
             conn.execute(
                 "UPDATE media SET root = ?, rel_path = ?, dir = ?, stem = ?, ext = ?, size = ?, "
-                "mtime_ns = ?, fingerprint = ?, last_seen = ? WHERE id = ?",
+                "mtime_ns = ?, fingerprint = ?, embedded_probe = ?, last_seen = ? WHERE id = ?",
                 (
                     root, os.path.relpath(path, root), os.path.dirname(path), stem,
-                    os.path.splitext(path)[1].lower(), st.st_size, st.st_mtime_ns, fp, now, media_id,
+                    os.path.splitext(path)[1].lower(), st.st_size, st.st_mtime_ns, fp,
+                    probe_fp, now, media_id,
                 ),
             )
             if zh:
@@ -382,9 +408,9 @@ class LibraryScanner:
             counts["has_subtitle"] += 1
             self._cancel_queued(conn, task, now)
             conn.execute(
-                "UPDATE media SET status = 'has_zh', subtitle_path = ?, subtitle_kind = ?, last_seen = ? "
-                "WHERE id = ?",
-                (zh_path, zh_kind, now, media_id),
+                "UPDATE media SET status = 'has_zh', subtitle_path = ?, subtitle_kind = ?, "
+                "embedded_probe = ?, last_seen = ? WHERE id = ?",
+                (zh_path, zh_kind, probe_fp, now, media_id),
             )
             return
 
@@ -393,9 +419,9 @@ class LibraryScanner:
 
         def mark(status: str, task_id: int | None) -> None:
             conn.execute(
-                "UPDATE media SET status = ?, subtitle_path = '', subtitle_kind = '', task_id = ?, "
-                "last_seen = ? WHERE id = ?",
-                (status, task_id, now, media_id),
+                "UPDATE media SET status = ?, subtitle_path = '', subtitle_kind = '', "
+                "embedded_probe = ?, task_id = ?, last_seen = ? WHERE id = ?",
+                (status, probe_fp, task_id, now, media_id),
             )
 
         if task_active:
@@ -484,12 +510,15 @@ class LibraryScanner:
         st = os.stat(norm)
         if st.st_size < settings.min_file_size_mb * 1024 * 1024:
             return {"ok": False, "code": "too_small", "error": "文件小于最小处理大小"}
-        zh = find_chinese_subtitle(
-            os.path.dirname(norm), os.path.splitext(os.path.basename(norm))[0],
-            os.listdir(os.path.dirname(norm)), settings,
-        )
+        zh = find_video_chinese_subtitle(norm, settings)
+        if zh is None and audio.has_embedded_chinese_subtitle(norm):
+            zh = ("", "embedded")
         if zh is not None:
-            return {"ok": False, "code": "subtitle_exists", "error": "该视频已存在中文字幕", "subtitle_path": zh[0]}
+            return {
+                "ok": False, "code": "subtitle_exists",
+                "error": "该视频已内嵌中文字幕" if zh[1] == "embedded" else "该视频已存在中文字幕",
+                "subtitle_path": zh[0], "subtitle_kind": zh[1],
+            }
         return {
             "ok": True, "path": norm, "root": root, "size": st.st_size,
             "mtime_ns": st.st_mtime_ns, "fingerprint": fingerprint_of(st.st_size, st.st_mtime_ns),
@@ -497,14 +526,21 @@ class LibraryScanner:
 
     @staticmethod
     def _cancel_queued(conn, task, now: float) -> None:
-        """检测到外部中文字幕后，把尚未开始的排队任务取消。"""
-        if task is None or task["status"] != "queued":
+        """检测到中文字幕后，取消排队任务并通知运行中的任务停止。"""
+        if task is None:
             return
-        conn.execute(
-            "UPDATE tasks SET status = 'canceled', message = '已存在中文字幕，已取消', finished_at = ?, "
-            "updated_at = ?, next_run_at = 0 WHERE id = ? AND status = 'queued'",
-            (now, now, task["id"]),
-        )
+        if task["status"] == "queued":
+            conn.execute(
+                "UPDATE tasks SET status = 'canceled', message = '已存在中文字幕，已取消', finished_at = ?, "
+                "updated_at = ?, next_run_at = 0 WHERE id = ? AND status = 'queued'",
+                (now, now, task["id"]),
+            )
+        elif task["status"] == "running":
+            conn.execute(
+                "UPDATE tasks SET cancel_requested = 1, message = '检测到中文字幕，正在取消', updated_at = ? "
+                "WHERE id = ? AND status = 'running'",
+                (now, task["id"]),
+            )
 
     @staticmethod
     def _match_root(path: str, roots: list[str]) -> str | None:

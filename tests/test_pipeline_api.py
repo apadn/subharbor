@@ -528,3 +528,89 @@ class TestApiAndQueue:
         client.post("/api/queue/resume")
         with db.session(str(env.ctx.db_path)) as conn:
             assert conn.execute("SELECT value FROM kv WHERE key='queue_paused'").fetchone()["value"] == "0"
+
+    def test_pipeline_skips_when_chinese_subtitle_added_before_run(self, env: Env, client):
+        client.post("/api/queue/pause")
+        video = add_video(env, "late-sub.mkv")
+        scan(client)
+        task = find_task(client, "late-sub.mkv")
+        assert task["status"] == "queued"
+        (env.media / "movies" / "late-sub.chs.srt").write_text(
+            "1\n00:00:01,000 --> 00:00:02,000\n中文字幕\n", encoding="utf-8",
+        )
+        client.post("/api/queue/resume")
+        skipped = wait_task(client, task["id"], ("canceled",), timeout=8)
+        assert skipped["message"] == "已存在中文字幕，已跳过"
+        assert env.fake.transcribe_calls == [] and env.fake.translate_calls == []
+        assert not (env.media / "movies" / "late-sub.zh.srt").exists()
+        with db.session(str(env.ctx.db_path)) as conn:
+            m = conn.execute("SELECT * FROM media WHERE path=?", (str(video),)).fetchone()
+        assert m["status"] == "has_zh" and m["subtitle_kind"] == "tagged"
+
+    def test_pipeline_skips_when_embedded_chinese_subtitle_found(self, env: Env, client):
+        client.post("/api/queue/pause")
+        add_video(env, "emb-late.mkv")
+        scan(client)
+        task = find_task(client, "emb-late.mkv")
+        env.fake.embedded_zh_names.add("emb-late.mkv")
+        client.post("/api/queue/resume")
+        skipped = wait_task(client, task["id"], ("canceled",), timeout=8)
+        assert skipped["message"] == "已存在中文字幕，已跳过"
+        assert env.fake.transcribe_calls == [] and env.fake.translate_calls == []
+        media = client.get("/api/media", params={"status": "has_zh"}).json()["items"]
+        assert any(m["name"] == "emb-late.mkv" and m["subtitle_kind"] == "embedded" for m in media)
+
+    def test_chinese_source_audio_skips_translation(self, env: Env, client):
+        env.fake.language = "zh"
+        add_video(env, "chinese-source.mkv")
+        scan(client)
+        task = find_task(client, "chinese-source.mkv")
+        done = wait_task(client, task["id"], ("done",), timeout=10)
+        assert done["source_language"] == "zh"
+        assert env.fake.translate_calls == []
+        assert not (env.ctx.work_dir / f"task-{task['id']}").exists()
+        content = (env.media / "movies" / "chinese-source.zh.srt").read_text(encoding="utf-8")
+        assert "line 0-0" in content and "[简体中文]" not in content
+
+    def test_pipeline_skips_when_chinese_subtitle_added_before_run(self, env: Env, client):
+        client.post("/api/queue/pause")
+        video = add_video(env, "late-sub.mkv")
+        scan(client)
+        task = find_task(client, "late-sub.mkv")
+        assert task["status"] == "queued"
+        (env.media / "movies" / "late-sub.chs.srt").write_text(
+            "1\n00:00:01,000 --> 00:00:02,000\n中文字幕\n", encoding="utf-8",
+        )
+        client.post("/api/queue/resume")
+        skipped = wait_task(client, task["id"], ("canceled",), timeout=8)
+        assert skipped["message"] == "已存在中文字幕，已跳过"
+        assert env.fake.transcribe_calls == [] and env.fake.translate_calls == []
+        assert not (env.media / "movies" / "late-sub.zh.srt").exists()
+        with db.session(str(env.ctx.db_path)) as conn:
+            m = conn.execute("SELECT * FROM media WHERE path=?", (str(video),)).fetchone()
+        assert m["status"] == "has_zh" and m["subtitle_kind"] == "tagged"
+
+    def test_pipeline_skips_when_embedded_chinese_subtitle_found(self, env: Env, client):
+        client.post("/api/queue/pause")
+        add_video(env, "emb-late.mkv")
+        scan(client)
+        task = find_task(client, "emb-late.mkv")
+        env.fake.embedded_zh_names.add("emb-late.mkv")
+        client.post("/api/queue/resume")
+        skipped = wait_task(client, task["id"], ("canceled",), timeout=8)
+        assert skipped["message"] == "已存在中文字幕，已跳过"
+        assert env.fake.transcribe_calls == [] and env.fake.translate_calls == []
+        media = client.get("/api/media", params={"status": "has_zh"}).json()["items"]
+        assert any(m["name"] == "emb-late.mkv" and m["subtitle_kind"] == "embedded" for m in media)
+
+    def test_chinese_source_audio_skips_translation(self, env: Env, client):
+        env.fake.language = "zh"
+        add_video(env, "chinese-source.mkv")
+        scan(client)
+        task = find_task(client, "chinese-source.mkv")
+        done = wait_task(client, task["id"], ("done",), timeout=10)
+        assert done["source_language"] == "zh"
+        assert env.fake.translate_calls == []
+        assert not (env.ctx.work_dir / f"task-{task['id']}").exists()
+        content = (env.media / "movies" / "chinese-source.zh.srt").read_text(encoding="utf-8")
+        assert "line 0-0" in content and "[简体中文]" not in content

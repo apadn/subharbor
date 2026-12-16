@@ -87,6 +87,66 @@ class TestScanner:
         assert t["a.mkv"]["status"] == "queued" and t["a.mkv"]["error"] == "" and t["a.mkv"]["attempts"] == 0
         assert media(env)["a.mkv"]["status"] == "tracked"
 
+    def test_embedded_chinese_subtitle_skips(self, env: Env):
+        scanner = make_scanner(env)
+        movies = env.media / "movies"
+        write_video(movies / "emb.mkv")
+        env.fake.embedded_zh_names.add("emb.mkv")
+        result = scanner.scan()
+        assert result["has_subtitle"] == 1 and result["queued"] == 0
+        m = media(env)["emb.mkv"]
+        assert m["status"] == "has_zh" and m["subtitle_kind"] == "embedded"
+        assert m["subtitle_path"] == "" and m["embedded_probe"] != ""
+        assert "emb.mkv" not in tasks(env)
+        # 手动入队同样拒绝
+        info = scanner.inspect_video(str(movies / "emb.mkv"))
+        assert info["ok"] is False and info["code"] == "subtitle_exists"
+        assert info["subtitle_kind"] == "embedded" and "内嵌" in info["error"]
+        # 再次扫描不重复探测，仍保持 has_zh
+        calls = []
+        original = env.fake.embedded_zh_names
+        from app import audio as audio_mod
+        orig_fn = audio_mod.has_embedded_chinese_subtitle
+        audio_mod.has_embedded_chinese_subtitle = lambda p: calls.append(p) or (os.path.basename(p) in original)
+        try:
+            result2 = scanner.scan()
+        finally:
+            audio_mod.has_embedded_chinese_subtitle = orig_fn
+        assert result2["queued"] == 0 and media(env)["emb.mkv"]["status"] == "has_zh"
+        assert calls == []
+
+    def test_scan_running_task_is_canceled_when_chinese_subtitle_appears(self, env: Env, client):
+        def blocker(audio_path, on_progress, abort_check):
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                abort_check()
+                time.sleep(0.05)
+
+        env.fake.transcribe_hook = blocker
+        movies = env.media / "movies"
+        write_video(movies / "run.mkv")
+        resp = client.post("/api/scan", json={})
+        assert resp.status_code == 200
+        task = tasks(env)["run.mkv"]
+        deadline = time.time() + 6
+        while time.time() < deadline:
+            if tasks(env)["run.mkv"]["status"] == "running":
+                break
+            time.sleep(0.05)
+        assert tasks(env)["run.mkv"]["status"] == "running"
+        (movies / "run.chs.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\n中文字幕\n", encoding="utf-8")
+        resp = client.post("/api/scan", json={})
+        assert resp.status_code == 200
+        deadline = time.time() + 8
+        row = tasks(env)["run.mkv"]
+        while time.time() < deadline and row["status"] not in ("canceled",):
+            time.sleep(0.05)
+            row = tasks(env)["run.mkv"]
+        assert row["status"] == "canceled"
+        m = media(env)["run.mkv"]
+        assert m["status"] == "has_zh" and m["subtitle_kind"] == "tagged"
+        assert not (movies / "run.zh.srt").exists()
+
     def test_external_chinese_subtitle_cancels_queued_task(self, env: Env):
         scanner = make_scanner(env)
         movies = env.media / "movies"

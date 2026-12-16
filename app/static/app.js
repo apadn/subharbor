@@ -319,7 +319,7 @@ function sidebarHtml() {
     return `<a class="side-item ${active ? "active" : ""}" href="${item.hash}" ${active ? 'aria-current="page"' : ""}>${icon(item.icon, 18)}<span class="side-item-label">${item.label}</span>${badge}</a>`;
   }).join("");
   const eng = sideEngineSummary();
-  const version = (state.dashboard && state.dashboard.version) || "1.1.3";
+  const version = (state.dashboard && state.dashboard.version) || "1.1.4";
   const user = state.auth.enabled && state.auth.authenticated ? state.auth.user : null;
   const account = user
     ? `<div class="side-account">
@@ -674,8 +674,13 @@ function mediaRowHtml(m) {
   const fileName = (pth) => String(pth || "").split(/[\\/]/).pop();
   if (m.status === "has_zh") {
     tone = "green";
-    pill = plainPill(m.subtitle_kind === "generated" ? "已生成" : "已有字幕", "green");
-    sub = m.subtitle_path ? `${m.subtitle_kind === "generated" ? "已生成" : "字幕"}：${fileName(m.subtitle_path)} · ${shortDir(m.dir)}` : shortDir(m.dir);
+    const embedded = m.subtitle_kind === "embedded";
+    pill = plainPill(m.subtitle_kind === "generated" ? "已生成" : embedded ? "内嵌字幕" : "已有字幕", "green");
+    sub = embedded
+      ? `内嵌中文字幕 · ${shortDir(m.dir)}`
+      : m.subtitle_path
+        ? `${m.subtitle_kind === "generated" ? "已生成" : "字幕"}：${fileName(m.subtitle_path)} · ${shortDir(m.dir)}`
+        : shortDir(m.dir);
   } else if (m.status === "tracked") {
     tone = "blue";
     pill = taskStatus === "running" ? '<span class="pill pill-blue pulse"><span class="pill-dot"></span>处理中</span>' : plainPill("排队中", "blue");
@@ -1187,7 +1192,7 @@ function viewSettings() {
   const f = state.form;
   if (!f) return loadingBlock("正在加载设置…");
   const res = (state.settingsPayload && state.settingsPayload.resolved) || {};
-  const version = (state.dashboard && state.dashboard.version) || "1.1.3";
+  const version = (state.dashboard && state.dashboard.version) || "1.1.4";
   const rootsLocked = locked("media_roots");
   const roots = f.media_roots || [];
   const rootsHtml = roots.length
