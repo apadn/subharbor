@@ -21,7 +21,7 @@
 
 ## 快速开始（Docker Compose）
 
-1. 编辑 `docker-compose.yml`，把 `/volume1/video:/media` 改为 NAS 上的实际媒体路径（SMB / WebDAV 挂载目录扫描不到，需使用本地卷路径）。
+1. 编辑 `docker-compose.yml`，把 `/volume1/video:/media` 与 `/volume1/docker/subharbor:/data` 改为 NAS 上的实际路径（Unraid 常用 `/mnt/user/...`；SMB / WebDAV 挂载目录扫描不到，需使用本地卷路径）。
 2. 准备翻译服务（见下一节）；不翻译可在启动后到「引擎」页把后端改为「不翻译」。
 3. 构建并启动：
 
@@ -38,8 +38,6 @@
    docker compose up -d --no-build
    ```
 4. 打开 `http://NAS_IP:8080`，在「引擎」页下载 Whisper 模型（`small` 约 460 MB），然后到「媒体库」点「立即扫描」。
-
-容器以 UID `10001` 运行，`/data` 与 `/media` 需要对其可写；使用命名卷 `subharbor-data` 时无需处理，若把 `/data` 改为本地绑定挂载，请先 `chown -R 10001:10001 ./data`。
 
 ## 翻译服务
 
