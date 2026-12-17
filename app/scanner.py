@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import audio, db
+from . import audio, db, hard_subtitle
 from .config import Settings
 from .languages import find_video_chinese_subtitle
 
@@ -270,17 +270,19 @@ class LibraryScanner:
                 probe_fp = ""
                 if zh is None:
                     probe_row = conn.execute(
-                        "SELECT status, subtitle_kind, fingerprint, embedded_probe FROM media WHERE path = ?",
+                        "SELECT status, subtitle_kind, fingerprint, embedded_probe, hard_probe "
+                        "FROM media WHERE path = ?",
                         (norm,),
                     ).fetchone()
-                    if (
-                        probe_row is not None
-                        and probe_row["fingerprint"] == fp
-                        and probe_row["embedded_probe"] == fp
-                    ):
+                    if probe_row is not None and probe_row["fingerprint"] == fp:
                         probe_fp = fp
-                        if probe_row["status"] == "has_zh" and probe_row["subtitle_kind"] == "embedded":
+                        if probe_row["embedded_probe"] == fp:
+                            if probe_row["status"] == "has_zh" and probe_row["subtitle_kind"] == "embedded":
+                                zh = ("", "embedded")
+                        elif audio.has_embedded_chinese_subtitle(full):
                             zh = ("", "embedded")
+                        if zh is None and hard_subtitle.cached_probe_result(probe_row["hard_probe"], fp):
+                            zh = ("", "hard")
                     else:
                         if audio.has_embedded_chinese_subtitle(full):
                             zh = ("", "embedded")
@@ -363,7 +365,7 @@ class LibraryScanner:
             counts["changed"] += 1
             conn.execute(
                 "UPDATE media SET root = ?, rel_path = ?, dir = ?, stem = ?, ext = ?, size = ?, "
-                "mtime_ns = ?, fingerprint = ?, embedded_probe = ?, last_seen = ? WHERE id = ?",
+                "mtime_ns = ?, fingerprint = ?, embedded_probe = ?, hard_probe = '', last_seen = ? WHERE id = ?",
                 (
                     root, os.path.relpath(path, root), os.path.dirname(path), stem,
                     os.path.splitext(path)[1].lower(), st.st_size, st.st_mtime_ns, fp,

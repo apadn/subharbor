@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import audio, db
+from . import audio, db, hard_subtitle
 from .engines import TranslationFormatError, TranslatorError, build_transcriber, build_translator
 from .languages import find_video_chinese_subtitle, subtitle_file_is_chinese
 from .subtitle import Segment, build_srt, clean_line
@@ -206,12 +206,39 @@ class SubtitlePipeline:
     def __init__(self, ctx: "AppContext"):
         self.ctx = ctx
 
+    def _probe_hard_subtitle(self, video: str, settings) -> bool:
+        """OCR 检测画面硬字幕，结果按文件指纹缓存到 media.hard_probe。"""
+        if not settings.hard_subtitle_detect or not hard_subtitle.ocr_available():
+            return False
+        try:
+            st = os.stat(video)
+        except OSError:
+            return False
+        fp = f"{int(st.st_size)}:{int(st.st_mtime_ns)}"
+        with db.session(self.ctx.db_path) as conn:
+            row = conn.execute(
+                "SELECT hard_probe FROM media WHERE path = ?", (video,)
+            ).fetchone()
+        cached = hard_subtitle.cached_probe_result(row["hard_probe"] if row else "", fp)
+        if cached is not None:
+            return cached
+        hit = hard_subtitle.has_chinese_hard_subtitle(video)
+        if row is not None:
+            with db.session(self.ctx.db_path) as conn:
+                conn.execute(
+                    "UPDATE media SET hard_probe = ? WHERE path = ?",
+                    (f"{fp}|{'zh' if hit else 'no'}", video),
+                )
+        return hit
+
     def _existing_chinese_subtitle(self, video: str, settings) -> tuple[str, str] | None:
         hit = find_video_chinese_subtitle(video, settings)
         if hit is not None:
             return hit
         if audio.has_embedded_chinese_subtitle(video):
             return "", "embedded"
+        if self._probe_hard_subtitle(video, settings):
+            return "", "hard"
         return None
 
     # ------------------------------------------------------------------ entry

@@ -109,6 +109,8 @@ class FakeState:
     no_audio_names: set[str] = field(default_factory=set)
     corrupt_names: set[str] = field(default_factory=set)
     embedded_zh_names: set[str] = field(default_factory=set)
+    hard_zh_names: set[str] = field(default_factory=set)
+    hard_probe_calls: list[str] = field(default_factory=list)
     transcribe_calls: list[str] = field(default_factory=list)
     translate_calls: list[list[str]] = field(default_factory=list)
     probe_calls: list[str] = field(default_factory=list)
@@ -175,6 +177,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "translator_batch_chars": 200,
     "task_max_attempts": 3,
     "max_concurrent_tasks": 1,
+    "hard_subtitle_detect": False,
     "auth_enabled": False,
 }
 
@@ -195,6 +198,13 @@ def env(tmp_path, monkeypatch) -> Env:
         pipeline.audio, "has_embedded_chinese_subtitle",
         lambda path: os.path.basename(path) in fake.embedded_zh_names,
     )
+    monkeypatch.setattr(pipeline.hard_subtitle, "ocr_available", lambda: True)
+
+    def fake_hard_subtitle(path: str, duration: float = 0.0) -> bool:
+        fake.hard_probe_calls.append(os.path.basename(path))
+        return os.path.basename(path) in fake.hard_zh_names
+
+    monkeypatch.setattr(pipeline.hard_subtitle, "has_chinese_hard_subtitle", fake_hard_subtitle)
     return Env(ctx=ctx, data_dir=data_dir, media=media, fake=fake)
 
 

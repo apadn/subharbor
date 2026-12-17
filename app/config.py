@@ -10,7 +10,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 APP_NAME = "SubHarbor"
-VERSION = "1.1.4"
+VERSION = "1.1.5"
 
 ENV_PREFIX = "SUBHARBOR_"
 DATA_DIR_ENV = "SUBHARBOR_DATA_DIR"
@@ -45,6 +45,7 @@ class Settings(BaseModel):
     subtitle_extensions: list[str] = Field(default_factory=lambda: list(DEFAULT_SUBTITLE_EXTENSIONS))
     output_suffix: str = ".zh.srt"
     auto_generate: bool = True
+    hard_subtitle_detect: bool = True
     scan_on_startup: bool = True
     scan_interval_minutes: int = Field(default=30, ge=0, le=10080)
     min_file_size_mb: int = Field(default=1, ge=0, le=102400)

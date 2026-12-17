@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS media (
     subtitle_path TEXT NOT NULL DEFAULT '',
     subtitle_kind TEXT NOT NULL DEFAULT '',
     embedded_probe TEXT NOT NULL DEFAULT '',
+    hard_probe TEXT NOT NULL DEFAULT '',
     task_id INTEGER,
     first_seen REAL NOT NULL,
     last_seen REAL NOT NULL
@@ -141,6 +142,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
     columns = {row[1] for row in conn.execute("PRAGMA table_info(media)")}
     if "embedded_probe" not in columns:
         conn.execute("ALTER TABLE media ADD COLUMN embedded_probe TEXT NOT NULL DEFAULT ''")
+    if "hard_probe" not in columns:
+        conn.execute("ALTER TABLE media ADD COLUMN hard_probe TEXT NOT NULL DEFAULT ''")
 
 
 def init_db(db_path: str) -> None:

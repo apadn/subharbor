@@ -319,7 +319,7 @@ function sidebarHtml() {
     return `<a class="side-item ${active ? "active" : ""}" href="${item.hash}" ${active ? 'aria-current="page"' : ""}>${icon(item.icon, 18)}<span class="side-item-label">${item.label}</span>${badge}</a>`;
   }).join("");
   const eng = sideEngineSummary();
-  const version = (state.dashboard && state.dashboard.version) || "1.1.4";
+  const version = (state.dashboard && state.dashboard.version) || "1.1.5";
   const user = state.auth.enabled && state.auth.authenticated ? state.auth.user : null;
   const account = user
     ? `<div class="side-account">
@@ -675,12 +675,13 @@ function mediaRowHtml(m) {
   if (m.status === "has_zh") {
     tone = "green";
     const embedded = m.subtitle_kind === "embedded";
-    pill = plainPill(m.subtitle_kind === "generated" ? "已生成" : embedded ? "内嵌字幕" : "已有字幕", "green");
-    sub = embedded
-      ? `内嵌中文字幕 · ${shortDir(m.dir)}`
-      : m.subtitle_path
-        ? `${m.subtitle_kind === "generated" ? "已生成" : "字幕"}：${fileName(m.subtitle_path)} · ${shortDir(m.dir)}`
-        : shortDir(m.dir);
+    const hard = m.subtitle_kind === "hard";
+    pill = plainPill(m.subtitle_kind === "generated" ? "已生成" : embedded ? "内嵌字幕" : hard ? "画面字幕" : "已有字幕", "green");
+    if (embedded) sub = `内嵌中文字幕 · ${shortDir(m.dir)}`;
+    else if (hard) sub = `画面硬字幕（OCR 识别） · ${shortDir(m.dir)}`;
+    else sub = m.subtitle_path
+      ? `${m.subtitle_kind === "generated" ? "已生成" : "字幕"}：${fileName(m.subtitle_path)} · ${shortDir(m.dir)}`
+      : shortDir(m.dir);
   } else if (m.status === "tracked") {
     tone = "blue";
     pill = taskStatus === "running" ? '<span class="pill pill-blue pulse"><span class="pill-dot"></span>处理中</span>' : plainPill("排队中", "blue");
@@ -1192,7 +1193,7 @@ function viewSettings() {
   const f = state.form;
   if (!f) return loadingBlock("正在加载设置…");
   const res = (state.settingsPayload && state.settingsPayload.resolved) || {};
-  const version = (state.dashboard && state.dashboard.version) || "1.1.4";
+  const version = (state.dashboard && state.dashboard.version) || "1.1.5";
   const rootsLocked = locked("media_roots");
   const roots = f.media_roots || [];
   const rootsHtml = roots.length
@@ -1233,6 +1234,7 @@ function viewSettings() {
         </div>
         ${settingRow("输出字幕后缀", "默认 <code>.zh.srt</code>，与视频同名，例如 movie.mkv → movie.zh.srt。若后缀为 .srt 且已有英文同名文件，会自动改用 .zh.srt 避免覆盖。", `<input class="field-input" data-setting="output_suffix" value="${esc(f.output_suffix)}" ${dis("output_suffix")} style="width:128px" spellcheck="false">`, "stack-mobile")}
         ${settingRow("自动生成字幕", "扫描发现缺失中文字幕的视频后自动加入队列；关闭后只做记录，需要在媒体库手动加入。", switchControl("auto_generate"))}
+        ${settingRow("画面硬字幕识别", "对没有外挂/内嵌字幕的视频抽帧识别画面上的中文硬字幕，命中后跳过语音识别与翻译。每部视频首次检测会额外占用一段时间 CPU。", switchControl("hard_subtitle_detect"))}
         ${settingRow("启动时自动扫描", "服务启动后自动扫描一次媒体库。", switchControl("scan_on_startup"))}
         ${settingRow("定时扫描间隔", "无人值守时按固定间隔增量扫描，只处理新增或变化的视频。", `<select class="field-input" data-setting="scan_interval_minutes" data-numeric="1" ${dis("scan_interval_minutes")} style="width:170px">${intervalOptions}</select>`, "stack-mobile")}
         ${settingRow("最小处理文件大小", "小于该大小的视频会被忽略，避免处理预告片或样本文件。", `<div class="row">${stepper("min_file_size_mb", 0, 102400)}<span class="field-hint">MB</span></div>`)}

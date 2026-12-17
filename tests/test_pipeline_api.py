@@ -572,45 +572,40 @@ class TestApiAndQueue:
         content = (env.media / "movies" / "chinese-source.zh.srt").read_text(encoding="utf-8")
         assert "line 0-0" in content and "[简体中文]" not in content
 
-    def test_pipeline_skips_when_chinese_subtitle_added_before_run(self, env: Env, client):
+    def test_pipeline_skips_when_hard_chinese_subtitle_detected(self, env: Env, client):
+        env.ctx.settings.save({"hard_subtitle_detect": True})
         client.post("/api/queue/pause")
-        video = add_video(env, "late-sub.mkv")
+        video = add_video(env, "hard-sub.mkv")
         scan(client)
-        task = find_task(client, "late-sub.mkv")
+        task = find_task(client, "hard-sub.mkv")
         assert task["status"] == "queued"
-        (env.media / "movies" / "late-sub.chs.srt").write_text(
-            "1\n00:00:01,000 --> 00:00:02,000\n中文字幕\n", encoding="utf-8",
-        )
+        env.fake.hard_zh_names.add("hard-sub.mkv")
         client.post("/api/queue/resume")
         skipped = wait_task(client, task["id"], ("canceled",), timeout=8)
         assert skipped["message"] == "已存在中文字幕，已跳过"
         assert env.fake.transcribe_calls == [] and env.fake.translate_calls == []
-        assert not (env.media / "movies" / "late-sub.zh.srt").exists()
+        assert env.fake.hard_probe_calls == ["hard-sub.mkv"]
+        assert not (env.media / "movies" / "hard-sub.zh.srt").exists()
         with db.session(str(env.ctx.db_path)) as conn:
             m = conn.execute("SELECT * FROM media WHERE path=?", (str(video),)).fetchone()
-        assert m["status"] == "has_zh" and m["subtitle_kind"] == "tagged"
-
-    def test_pipeline_skips_when_embedded_chinese_subtitle_found(self, env: Env, client):
-        client.post("/api/queue/pause")
-        add_video(env, "emb-late.mkv")
+        assert m["status"] == "has_zh" and m["subtitle_kind"] == "hard" and m["subtitle_path"] == ""
+        assert m["hard_probe"].endswith("|zh")
+        # 重新扫描保持 has_zh，不重复 OCR
         scan(client)
-        task = find_task(client, "emb-late.mkv")
-        env.fake.embedded_zh_names.add("emb-late.mkv")
-        client.post("/api/queue/resume")
-        skipped = wait_task(client, task["id"], ("canceled",), timeout=8)
-        assert skipped["message"] == "已存在中文字幕，已跳过"
-        assert env.fake.transcribe_calls == [] and env.fake.translate_calls == []
-        media = client.get("/api/media", params={"status": "has_zh"}).json()["items"]
-        assert any(m["name"] == "emb-late.mkv" and m["subtitle_kind"] == "embedded" for m in media)
+        with db.session(str(env.ctx.db_path)) as conn:
+            m = conn.execute("SELECT * FROM media WHERE path=?", (str(video),)).fetchone()
+        assert m["status"] == "has_zh" and m["subtitle_kind"] == "hard"
+        assert env.fake.hard_probe_calls == ["hard-sub.mkv"]
 
-    def test_chinese_source_audio_skips_translation(self, env: Env, client):
-        env.fake.language = "zh"
-        add_video(env, "chinese-source.mkv")
+    def test_pipeline_hard_subtitle_probe_miss_still_generates(self, env: Env, client):
+        env.ctx.settings.save({"hard_subtitle_detect": True})
+        video = add_video(env, "no-hard-sub.mkv")
         scan(client)
-        task = find_task(client, "chinese-source.mkv")
+        task = find_task(client, "no-hard-sub.mkv")
         done = wait_task(client, task["id"], ("done",), timeout=10)
-        assert done["source_language"] == "zh"
-        assert env.fake.translate_calls == []
-        assert not (env.ctx.work_dir / f"task-{task['id']}").exists()
-        content = (env.media / "movies" / "chinese-source.zh.srt").read_text(encoding="utf-8")
-        assert "line 0-0" in content and "[简体中文]" not in content
+        assert done["status"] == "done"
+        assert env.fake.hard_probe_calls == ["no-hard-sub.mkv"]
+        with db.session(str(env.ctx.db_path)) as conn:
+            m = conn.execute("SELECT * FROM media WHERE path=?", (str(video),)).fetchone()
+        assert m["status"] == "has_zh" and m["subtitle_kind"] == "generated"
+        assert m["hard_probe"].endswith("|no")

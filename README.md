@@ -5,7 +5,7 @@
 ## 功能
 
 - **增量扫描**：启动时、定时（默认 30 分钟）或手动扫描媒体目录；按文件大小与修改时间识别新增/变化文件，忽略隐藏目录、`@eaDir`、`#recycle` 等 NAS 系统目录。
-- **中文字幕检测**：查找视频同目录及 `Subs` / `Subtitles` 等字幕子目录中的外挂字幕（文件名与视频名不区分大小写），识别 `zh` / `chs` / `chi` / `zh-CN` / `简体` 等语言标签；无标签时读取字幕内容按中文字符占比判断，支持 SRT / ASS / SSA / VTT 及 UTF-8、GB18030、Big5、UTF-16 编码。同时通过 ffmpeg 识别 MKV / MP4 等容器内嵌的中文字幕轨道（语言标签、轨道标题，或抽取未标注语言文本轨道前段判断内容）。
+- **中文字幕检测**：查找视频同目录及 `Subs` / `Subtitles` 等字幕子目录中的外挂字幕（文件名与视频名不区分大小写），识别 `zh` / `chs` / `chi` / `zh-CN` / `简体` 等语言标签；无标签时读取字幕内容按中文字符占比判断，支持 SRT / ASS / SSA / VTT 及 UTF-8、GB18030、Big5、UTF-16 编码。同时通过 ffmpeg 识别 MKV / MP4 等容器内嵌的中文字幕轨道（语言标签、轨道标题，或抽取未标注语言文本轨道前段判断内容）；对没有字幕轨的视频，抽取多个时间点的画面下部区域做 OCR，画面已有中文硬字幕（排除日文假名台词）时跳过转写与翻译。
 - **低资源语音识别**：faster-whisper（CTranslate2 `int8` 量化），纯 CPU 推理；音频按时长分段（默认 600 秒）并逐段落盘检查点。
 - **本地翻译**：Ollama 原生接口或 llama.cpp 的 OpenAI 兼容接口；填入服务地址后自动检测本地模型并可选择填入；按条数与字符数分批，输出行数不符时自动对半拆分重试；译文写入 SQLite 缓存，重复台词不重复请求。
 - **访问验证**：密码登录默认开启，首次访问注册管理员账号，登录后可在设置页添加成员、修改密码或关闭登录验证。
@@ -14,7 +14,7 @@
 
 ## 工作流程
 
-1. 扫描媒体目录；已有中文字幕（外挂或内嵌）的视频记为 `has_zh`，缺失的进入队列（关闭「自动生成字幕」时只记录不排队）。
+1. 扫描媒体目录；已有中文字幕（外挂或内嵌）的视频记为 `has_zh`，缺失的进入队列（关闭「自动生成字幕」时只记录不排队）。任务开始前再检测画面硬字幕，命中则记为 `has_zh` 并跳过。
 2. ffmpeg 解析媒体信息并抽取 16 kHz 单声道 WAV。
 3. 按 `chunk_seconds` 切分音频，逐块用 Whisper 转写，每块结果写入 `chunks/transcript_XXXX.json`。
 4. 合并字幕文本，按 `translator_batch_size` / `translator_batch_chars` 分批送本地模型翻译，每批写入 `translate/batch_XXXX.json`；原始语音为中文且目标为 `简体中文` 时跳过翻译，直接使用识别文本。
@@ -35,7 +35,7 @@
    已有离线镜像包时无需构建，直接导入后启动：
 
    ```bash
-   docker load -i subharbor-1.1.4-linux-amd64.tar
+   docker load -i subharbor-1.1.5-linux-amd64.tar
    docker compose up -d --no-build
    ```
 4. 打开 `http://NAS_IP:8080`，首次访问先注册管理员账号并登录；在「引擎」页下载 Whisper 模型（`small` 约 460 MB），然后到「媒体库」点「立即扫描」。
@@ -90,6 +90,7 @@ llama-server -m qwen2.5-1.5b-instruct-q4_k_m.gguf \
 | `SUBHARBOR_MEDIA_ROOTS` | `/media` | 媒体目录列表 |
 | `SUBHARBOR_OUTPUT_SUFFIX` | `.zh.srt` | 输出字幕后缀，必须以字幕扩展名结尾 |
 | `SUBHARBOR_AUTO_GENERATE` | `true` | 扫描到缺失字幕的视频时自动入队 |
+| `SUBHARBOR_HARD_SUBTITLE_DETECT` | `true` | 抽帧 OCR 识别画面中文硬字幕（无字幕轨视频首次检测需数十秒 CPU） |
 | `SUBHARBOR_SCAN_ON_STARTUP` | `true` | 服务启动后扫描一次 |
 | `SUBHARBOR_SCAN_INTERVAL_MINUTES` | `30` | 定时扫描间隔，`0` 关闭 |
 | `SUBHARBOR_MIN_FILE_SIZE_MB` | `1` | 小于该大小的视频跳过 |
@@ -135,7 +136,8 @@ llama-server -m qwen2.5-1.5b-instruct-q4_k_m.gguf \
 - 输出路径为视频同目录下的 `<视频同名><输出后缀>`。
 - 若目标路径已存在且不是中文字幕，依次退让到 `<视频同名>.zh.srt`、`<视频同名>.subharbor.srt`，不覆盖已有的外文字幕。
 - 视频同目录或 `Subs` / `Subtitles` 等子目录下已存在中文字幕（`xxx.zh.srt`、`xxx.chs&eng.ass`、内容为中文的 `xxx.srt` 等），或容器内嵌中文字幕轨道（如 MKV 里的 `chi` / `简体中文` 轨道）的视频不入队，媒体库标记为「已有字幕」/「内嵌字幕」。
-- 任务开始前与转写完成进入翻译前都会重新检查字幕；扫描发现外部新增的中文字幕会取消排队任务，并请求正在运行的任务停止。若视频画面已烧录硬字幕（没有外挂或内嵌字幕轨），无法自动识别，可在媒体库点「忽略」。
+- 没有外挂/内嵌字幕轨的视频在任务开始前抽帧 OCR：画面已有中文硬字幕则跳过并标记为「画面字幕」；检测结果按文件指纹缓存，重复扫描不会重复识别，日文假名、英文或纯画面不误判。OCR 不可用或已关闭「画面硬字幕识别」时，可在媒体库点「忽略」。
+- 任务开始前与转写完成进入翻译前都会重新检查字幕；扫描发现外部新增的中文字幕会取消排队任务，并请求正在运行的任务停止。
 - 已生成的 SRT 被删除后，下一次扫描会重新入队。
 
 ## 断点续传与重试
@@ -201,7 +203,7 @@ python -m venv .venv
 
 ## 验证范围与已知限制
 
-- 镜像 `ghcr.io/apadn/subharbor:1.1.4`（同 `:latest`，1.36 GB）在 Windows Docker Desktop（WSL2，linux/amd64）上构建并启动验证：健康检查通过、非 root（默认 UID/GID 10001，`PUID` / `PGID` 可覆盖）、内置 ffmpeg 7.1.6、`faster-whisper 1.2.1` / `av 18.1.1` / `ctranslate2 4.9.3` 可导入、静态页面与扫描/设置/仪表盘接口正常；登录验证（未登录 401、注册管理员、退出后 401、错误密码 401）与 Ollama / llama.cpp 模型检测接口（本地模拟服务）通过；手动放置到 `/data/models/whisper/faster-whisper-small` 的真实 faster-whisper-small 权重无需环境变量即可识别并加载（int8，约 3.9 秒），并对 wav 完成 `decode_audio` 与 `transcribe`（VAD 开/关）验证；内嵌中文字幕检测（MKV 内 `chi` / `简体中文` 轨道、未标语言的中文文本轨道识别为跳过，英文轨道与伪造视频不误判）、`Subs` 子目录及大小写不敏感的外挂字幕识别、任务开始前发现新增字幕自动跳过均在容器内通过；离线包为 `dist/subharbor-1.1.4-linux-amd64.tar`（约 336 MB）。
+- 镜像 `ghcr.io/apadn/subharbor:1.1.5`（同 `:latest`，约 1.7 GB）在 Windows Docker Desktop（WSL2，linux/amd64）上构建并启动验证：健康检查通过、非 root（默认 UID/GID 10001，`PUID` / `PGID` 可覆盖）、内置 ffmpeg 7.1.6、`faster-whisper 1.2.1` / `av 18.1.1` / `ctranslate2 4.9.3` / `rapidocr 3.10.1` 可导入；扫描、设置、任务与媒体接口正常，登录验证（未登录 401、注册管理员、退出后 401、错误密码 401）与 Ollama / llama.cpp 模型检测接口（本地模拟服务）通过；真实 faster-whisper-small 权重离线识别与加载通过；内嵌/外挂中文字幕检测、任务开始前新增字幕跳过通过；画面硬字幕 OCR 实测 573 MB 无字幕轨中文硬字幕视频约 24 秒命中并跳过任务、媒体标记「画面字幕」，再次扫描 0.06 秒保持状态且不重复 OCR，合成中文硬字幕命中、日文假名与英文硬字幕不误判，设置开关与媒体库标签（Edge 无头浏览器）无报错；离线包为 `dist/subharbor-1.1.5-linux-amd64.tar`（约 437 MB）。
 - 未在真实 Ollama / llama.cpp 上跑完整端到端翻译：翻译请求、状态探测与界面联调使用本地模拟 Ollama HTTP 服务验证；Whisper 已用真实 faster-whisper-small 权重验证离线加载，未跑完整音频转写流水线。
 - 镜像面向 `linux/amd64`，未在 ARM64 NAS 上验证。
 - 仅支持 CPU 推理，不启用 CUDA / OpenVINO。
