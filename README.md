@@ -210,3 +210,7 @@ python -m venv .venv
 - 密码登录、注册、改密与模型自动检测已在真实服务上完成浏览器走查（桌面 + 移动端，Ollama 与 llama.cpp 检测走本地模拟服务），见 `docs/screenshots/auth-*.png`、`engine-0*.png`。
 - 首次下载模型需要容器可访问 Hugging Face（或配置的 `HF_ENDPOINT` 镜像）；网络不通时可从「引擎」页给出的链接手动下载。
 - 无转写速度基准数据，不同 CPU 差异较大。
+
+## 许可证
+
+本项目以 [MIT 协议](LICENSE) 开源。
