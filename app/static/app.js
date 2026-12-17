@@ -14,6 +14,7 @@ const ICONS = {
   pause: '<rect x="6.5" y="5" width="4" height="14" rx="1.3" fill="currentColor" stroke="none"/><rect x="13.5" y="5" width="4" height="14" rx="1.3" fill="currentColor" stroke="none"/>',
   play: '<path d="M7 5.3v13.4a1 1 0 0 0 1.52.85l11-6.7a1 1 0 0 0 0-1.7l-11-6.7A1 1 0 0 0 7 5.3Z" fill="currentColor" stroke="none"/>',
   x: '<path d="M6 6l12 12M18 6 6 18"/>',
+  ban: '<circle cx="12" cy="12" r="9"/><path d="m6 6 12 12"/>',
   retry: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
   trash: '<path d="M4 7h16M9.5 7V5.2A1.2 1.2 0 0 1 10.7 4h2.6a1.2 1.2 0 0 1 1.2 1.2V7M6 7l.9 11.6A2 2 0 0 0 8.9 20.5h6.2a2 2 0 0 0 2-1.9L18 7M10 11v5.5M14 11v5.5"/>',
   plus: '<path d="M12 5.5v13M5.5 12h13"/>',
@@ -116,6 +117,7 @@ const state = {
   testResult: null,
   prepareResult: null,
   newRoot: "",
+  newExclude: "",
   confirm: null,
   theme: "auto",
   renderedView: "",
@@ -319,7 +321,7 @@ function sidebarHtml() {
     return `<a class="side-item ${active ? "active" : ""}" href="${item.hash}" ${active ? 'aria-current="page"' : ""}>${icon(item.icon, 18)}<span class="side-item-label">${item.label}</span>${badge}</a>`;
   }).join("");
   const eng = sideEngineSummary();
-  const version = (state.dashboard && state.dashboard.version) || "1.1.5";
+  const version = (state.dashboard && state.dashboard.version) || "1.1.6";
   const user = state.auth.enabled && state.auth.authenticated ? state.auth.user : null;
   const account = user
     ? `<div class="side-account">
@@ -1193,12 +1195,17 @@ function viewSettings() {
   const f = state.form;
   if (!f) return loadingBlock("正在加载设置…");
   const res = (state.settingsPayload && state.settingsPayload.resolved) || {};
-  const version = (state.dashboard && state.dashboard.version) || "1.1.5";
+  const version = (state.dashboard && state.dashboard.version) || "1.1.6";
   const rootsLocked = locked("media_roots");
   const roots = f.media_roots || [];
   const rootsHtml = roots.length
     ? roots.map((r, i) => `<div class="root-item">${icon("folder", 16)}<span class="root-path" title="${esc(r)}">${esc(r)}</span><button class="btn btn-sm btn-ghost btn-icon" data-action="remove-root" data-index="${i}" aria-label="移除 ${esc(r)}" title="移除" ${rootsLocked ? "disabled" : ""}>${icon("x", 15)}</button></div>`).join("")
     : `<div class="field-hint">还没有媒体目录，添加后保存并扫描。</div>`;
+  const exLocked = locked("exclude_patterns");
+  const excludes = f.exclude_patterns || [];
+  const excludeHtml = excludes.length
+    ? excludes.map((r, i) => `<div class="root-item">${icon("ban", 16)}<span class="root-path" title="${esc(r)}">${esc(r)}</span><button class="btn btn-sm btn-ghost btn-icon" data-action="remove-exclude" data-index="${i}" aria-label="移除 ${esc(r)}" title="移除" ${exLocked ? "disabled" : ""}>${icon("x", 15)}</button></div>`).join("")
+    : `<div class="field-hint">还没有排除规则。</div>`;
 
   const interval = Number(f.scan_interval_minutes);
   const intervals = INTERVAL_OPTIONS.some(([v]) => v === interval) ? INTERVAL_OPTIONS : [...INTERVAL_OPTIONS, [interval, `每 ${interval} 分钟`]].sort((a, b) => a[0] - b[0]);
@@ -1231,6 +1238,13 @@ function viewSettings() {
             <button class="btn btn-tinted" data-action="add-root" ${rootsLocked ? "disabled" : ""}>${icon("plus", 14)}添加</button>
           </div>
           <div class="field-hint" style="margin-top:8px">目录变化保存后，点击「立即扫描」即可发现新目录中的视频。</div>
+          <div class="field-label" style="margin:18px 0 8px">排除规则 <span class="optional">文件夹、文件名或通配符，不区分大小写${exLocked ? " · 由环境变量 SUBHARBOR_EXCLUDE_PATTERNS 锁定" : ""}</span></div>
+          <div class="root-list">${excludeHtml}</div>
+          <div class="root-add">
+            <input class="field-input" id="new-exclude-input" placeholder="/media/movies/预告片、*sample.mkv、movies/Subs" value="${esc(state.newExclude || "")}" autocomplete="off" spellcheck="false" aria-label="排除规则" ${exLocked ? "disabled" : ""}>
+            <button class="btn btn-tinted" data-action="add-exclude" ${exLocked ? "disabled" : ""}>${icon("plus", 14)}添加</button>
+          </div>
+          <div class="field-hint" style="margin-top:8px">匹配文件夹时其下全部视频跳过；可用绝对路径、相对媒体目录路径、* 与 ** 通配符。保存后立即取消并清理命中项。</div>
         </div>
         ${settingRow("输出字幕后缀", "默认 <code>.zh.srt</code>，与视频同名，例如 movie.mkv → movie.zh.srt。若后缀为 .srt 且已有英文同名文件，会自动改用 .zh.srt 避免覆盖。", `<input class="field-input" data-setting="output_suffix" value="${esc(f.output_suffix)}" ${dis("output_suffix")} style="width:128px" spellcheck="false">`, "stack-mobile")}
         ${settingRow("自动生成字幕", "扫描发现缺失中文字幕的视频后自动加入队列；关闭后只做记录，需要在媒体库手动加入。", switchControl("auto_generate"))}
@@ -1977,6 +1991,7 @@ async function saveSettings() {
     state.settingsPayload = res;
     state.form = deepCloneSettings(res.settings);
     state.newRoot = "";
+    state.newExclude = "";
     state.prepareResult = null;
     state.testResult = null;
     toast("设置已保存", "success");
@@ -2273,9 +2288,34 @@ async function handleAction(action, el, event) {
       }
       break;
     }
+    case "add-exclude": {
+      if (!state.form || locked("exclude_patterns")) break;
+      let value = (state.newExclude || "").trim().replace(/\\/g, "/");
+      if (!value) { toast("请输入要排除的文件夹、文件或通配符", "info"); break; }
+      if (value === "/" || value === ".") { toast("不能排除整个根目录", "error"); break; }
+      value = value.replace(/\/+$/, "");
+      const rules = state.form.exclude_patterns || (state.form.exclude_patterns = []);
+      if (rules.some((r) => String(r).toLowerCase() === value.toLowerCase())) { toast("该规则已在列表中", "info"); break; }
+      rules.push(value);
+      state.newExclude = "";
+      updateSaveBar();
+      renderView(true);
+      break;
+    }
+    case "remove-exclude": {
+      if (!state.form || locked("exclude_patterns")) break;
+      const idx = Number(el.dataset.index);
+      if (Array.isArray(state.form.exclude_patterns) && idx >= 0) {
+        state.form.exclude_patterns.splice(idx, 1);
+        updateSaveBar();
+        renderView(true);
+      }
+      break;
+    }
     case "reset-form": {
       state.form = deepCloneSettings(state.settingsPayload.settings);
       state.newRoot = "";
+      state.newExclude = "";
       state.prepareResult = null;
       state.testResult = null;
       resetTranslatorModels();
@@ -2338,6 +2378,7 @@ document.addEventListener("input", (e) => {
   if (el.matches("[data-auth-field]")) { state.auth[el.dataset.authField] = el.value; return; }
   if (el.matches("[data-test-text]")) { state.testText = el.value; return; }
   if (el.id === "new-root-input") { state.newRoot = el.value; return; }
+  if (el.id === "new-exclude-input") { state.newExclude = el.value; return; }
   if (el.matches("[data-search]")) {
     const which = el.dataset.search;
     if (which === "tasks") { state.tasks.q = el.value; state.tasks.limit = 30; runTaskSearch(); }
@@ -2380,6 +2421,11 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && e.target instanceof HTMLElement && e.target.id === "new-root-input") {
     e.preventDefault();
     const btn = document.querySelector('[data-action="add-root"]');
+    if (btn) btn.click();
+  }
+  if (e.key === "Enter" && e.target instanceof HTMLElement && e.target.id === "new-exclude-input") {
+    e.preventDefault();
+    const btn = document.querySelector('[data-action="add-exclude"]');
     if (btn) btn.click();
   }
 });

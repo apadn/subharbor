@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import audio, db, hard_subtitle
 from .config import Settings
+from .exclusions import ExclusionMatcher, is_excluded
 from .languages import find_video_chinese_subtitle
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -127,7 +128,7 @@ class LibraryScanner:
         run_id = self._begin_run(trigger, root or "")
         counts = {
             "roots": 0, "videos_found": 0, "new": 0, "changed": 0,
-            "has_subtitle": 0, "queued": 0, "ignored": 0, "removed": 0,
+            "has_subtitle": 0, "queued": 0, "ignored": 0, "removed": 0, "excluded": 0,
         }
         errors: list[str] = []
         seen: set[str] = set()
@@ -145,15 +146,19 @@ class LibraryScanner:
             return self._fail_run(run_id, "尚未配置媒体目录")
 
         run_started = time.time()
+        matcher = ExclusionMatcher(settings.exclude_patterns, settings.media_roots)
+        excluded_running = 0
         try:
             with db.session(ctx.db_path) as conn:
+                excluded_count, excluded_running = self._purge_excluded(conn, settings, matcher)
+                counts["excluded"] = excluded_count
                 for root_path in target_roots:
                     if not os.path.isdir(root_path):
                         errors.append(f"目录不存在：{root_path}")
                         continue
                     scanned_roots.append(root_path)
                     counts["roots"] += 1
-                    self._walk_root(conn, root_path, settings, counts, seen, errors)
+                    self._walk_root(conn, root_path, settings, counts, seen, errors, matcher)
 
                 if root is None:
                     self._cleanup_stale(conn, settings, counts, seen, scanned_roots, run_started)
@@ -182,6 +187,10 @@ class LibraryScanner:
                 f"扫描完成：发现 {counts['videos_found']} 个视频，新增 {counts['new']}，"
                 f"入队 {counts['queued']}，已有中文字幕 {counts['has_subtitle']}"
             )
+            if counts["excluded"]:
+                message += f"，排除规则清理 {counts['excluded']} 个"
+            if excluded_running:
+                message += f"，取消 {excluded_running} 个处理中任务"
             if errors:
                 message += f"，{len(errors)} 个目录异常"
             db.add_event(ctx.db_path, message, level="warn" if errors else "info", kind="scan")
@@ -232,16 +241,22 @@ class LibraryScanner:
         counts: dict[str, int],
         seen: set[str],
         errors: list[str],
+        matcher: ExclusionMatcher | None = None,
     ) -> None:
         min_bytes = settings.min_file_size_mb * 1024 * 1024
         video_exts = set(settings.video_extensions)
+        matcher = matcher or ExclusionMatcher(settings.exclude_patterns, settings.media_roots)
+        if matcher.matches(root):
+            return
 
         def on_error(exc: OSError) -> None:
             errors.append(f"无法读取目录 {exc.filename}：{exc.strerror}")
 
         for dirpath, dirnames, filenames in os.walk(root, onerror=on_error, followlinks=False):
             dirnames[:] = sorted(
-                d for d in dirnames if not d.startswith(".") and d.lower() not in IGNORED_DIRS
+                d for d in dirnames
+                if not d.startswith(".") and d.lower() not in IGNORED_DIRS
+                and not matcher.matches(os.path.join(dirpath, d))
             )
             videos = []
             for name in sorted(filenames):
@@ -249,6 +264,8 @@ class LibraryScanner:
                     continue
                 ext = os.path.splitext(name)[1].lower()
                 if ext not in video_exts:
+                    continue
+                if matcher.matches(os.path.join(dirpath, name)):
                     continue
                 videos.append(name)
             if not videos:
@@ -496,6 +513,59 @@ class LibraryScanner:
             conn.execute("DELETE FROM media WHERE id = ?", (row["id"],))
             counts["removed"] += 1
 
+    # ------------------------------------------------------- exclusion rules
+    @staticmethod
+    def _purge_excluded(
+        conn, settings: Settings, matcher: ExclusionMatcher | None = None
+    ) -> tuple[int, int]:
+        """移除命中排除规则的媒体与任务记录，运行中任务请求取消。"""
+        matcher = matcher or ExclusionMatcher(settings.exclude_patterns, settings.media_roots)
+        if not matcher:
+            return 0, 0
+        now = time.time()
+        affected: set[str] = set()
+        running = 0
+        for row in conn.execute("SELECT id, video_path, status FROM tasks").fetchall():
+            path = row["video_path"]
+            if not matcher.matches(path):
+                continue
+            affected.add(path)
+            if row["status"] == "running":
+                conn.execute(
+                    "UPDATE tasks SET cancel_requested = 1, message = '路径已排除，正在取消', "
+                    "updated_at = ? WHERE id = ? AND status = 'running'",
+                    (now, row["id"]),
+                )
+                running += 1
+            else:
+                conn.execute("DELETE FROM tasks WHERE id = ?", (row["id"],))
+        for row in conn.execute("SELECT id, path FROM media").fetchall():
+            if matcher.matches(row["path"]):
+                affected.add(row["path"])
+                conn.execute("DELETE FROM media WHERE id = ?", (row["id"],))
+        return len(affected), running
+
+    def apply_exclusions(self) -> dict[str, Any]:
+        """让当前排除规则立即生效（取消排队/处理中任务并清理媒体记录）。"""
+        settings = self.ctx.settings.load()
+        matcher = ExclusionMatcher(settings.exclude_patterns, settings.media_roots)
+        if not matcher:
+            return {"ok": True, "removed": 0, "running": 0}
+        with db.session(self.ctx.db_path) as conn:
+            removed, running = self._purge_excluded(conn, settings, matcher)
+        if removed or running:
+            parts = []
+            if removed:
+                parts.append(f"清理 {removed} 个视频记录")
+            if running:
+                parts.append(f"取消 {running} 个处理中任务")
+            db.add_event(
+                self.ctx.db_path, "排除规则生效：" + "，".join(parts),
+                level="warn" if running else "info", kind="scan",
+            )
+            self.ctx.notify_queue()
+        return {"ok": True, "removed": removed, "running": running}
+
     # ------------------------------------------------------- single add / enqueue
     def inspect_video(self, video_path: str) -> dict[str, Any]:
         """检查单个视频路径是否可入队，返回错误原因或基本信息。"""
@@ -506,6 +576,8 @@ class LibraryScanner:
         root = self._match_root(norm, settings.media_roots)
         if root is None:
             return {"ok": False, "code": "outside_roots", "error": "文件不在已配置的媒体目录内"}
+        if is_excluded(norm, settings.exclude_patterns, settings.media_roots):
+            return {"ok": False, "code": "excluded", "error": "该路径已被排除规则忽略"}
         ext = os.path.splitext(norm)[1].lower()
         if ext not in settings.video_extensions:
             return {"ok": False, "code": "bad_extension", "error": f"不支持的视频扩展名：{ext}"}

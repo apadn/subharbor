@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import audio, db, hard_subtitle
+from .exclusions import is_excluded
 from .engines import TranslationFormatError, TranslatorError, build_transcriber, build_translator
 from .languages import find_video_chinese_subtitle, subtitle_file_is_chinese
 from .subtitle import Segment, build_srt, clean_line
@@ -275,6 +276,9 @@ class SubtitlePipeline:
         task_id = int(task["id"])
         video = task["video_path"]
         name = os.path.basename(video)
+        if is_excluded(video, settings.exclude_patterns, settings.media_roots):
+            self._finish_excluded(task)
+            return
         existing = self._existing_chinese_subtitle(video, settings)
         if existing is not None:
             self._finish_skipped(task, existing[0], existing[1])
@@ -633,6 +637,25 @@ class SubtitlePipeline:
             )
         except Exception:  # noqa: BLE001
             log.exception("记录跳过状态失败")
+
+    def _finish_excluded(self, task: dict[str, Any]) -> None:
+        """路径被排除规则命中：跳过任务并清理媒体记录。"""
+        task_id = int(task["id"])
+        now = time.time()
+        name = os.path.basename(task["video_path"])
+        try:
+            self._update(
+                task_id, status="canceled", message="路径已排除，已跳过", error="",
+                cancel_requested=0, finished_at=now, updated_at=now, next_run_at=0,
+            )
+            with db.session(self.ctx.db_path) as conn:
+                conn.execute("DELETE FROM media WHERE path = ?", (task["video_path"],))
+            db.add_event(
+                self.ctx.db_path, f"已跳过：{name}（已被排除规则忽略）",
+                kind="task", task_id=task_id,
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("记录排除跳过状态失败")
 
     def _finish_cancelled(self, task: dict[str, Any]) -> None:
         task_id = int(task["id"])

@@ -9,8 +9,10 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from .exclusions import normalize_rule
+
 APP_NAME = "SubHarbor"
-VERSION = "1.1.5"
+VERSION = "1.1.6"
 
 ENV_PREFIX = "SUBHARBOR_"
 DATA_DIR_ENV = "SUBHARBOR_DATA_DIR"
@@ -41,6 +43,7 @@ class Settings(BaseModel):
 
     # ---- 媒体与扫描 ----
     media_roots: list[str] = Field(default_factory=lambda: ["/media"])
+    exclude_patterns: list[str] = Field(default_factory=list)
     video_extensions: list[str] = Field(default_factory=lambda: list(DEFAULT_VIDEO_EXTENSIONS))
     subtitle_extensions: list[str] = Field(default_factory=lambda: list(DEFAULT_SUBTITLE_EXTENSIONS))
     output_suffix: str = ".zh.srt"
@@ -96,6 +99,24 @@ class Settings(BaseModel):
             if norm not in roots:
                 roots.append(norm)
         return roots
+
+    @field_validator("exclude_patterns")
+    @classmethod
+    def _norm_exclude_patterns(cls, value: list[str]) -> list[str]:
+        rules: list[str] = []
+        seen: set[str] = set()
+        for raw in value:
+            text = str(raw).strip()
+            if not text:
+                continue
+            rule = normalize_rule(text)
+            if not rule:
+                raise ValueError(f"无效排除规则：{raw}")
+            key = rule.casefold()
+            if key not in seen:
+                seen.add(key)
+                rules.append(rule)
+        return rules
 
     @field_validator("video_extensions", "subtitle_extensions")
     @classmethod

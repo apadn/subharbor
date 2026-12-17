@@ -26,6 +26,7 @@ from .config import (
     data_dir_from_env, resolved_model_dir,
 )
 from .context import AppContext
+from .exclusions import is_excluded
 from .engines import (
     build_translator, check_translator, clear_model_cache, list_translator_models,
     prepare_whisper, whisper_status,
@@ -169,7 +170,7 @@ def _settings_payload(ctx: AppContext) -> dict[str, Any]:
 
 def _error_status(code: str, default: int = 400) -> int:
     return {"not_found": 404, "subtitle_exists": 409, "active": 409, "not_active": 409,
-            "outside_roots": 403, "not_writable": 409}.get(code, default)
+            "outside_roots": 403, "excluded": 403, "not_writable": 409}.get(code, default)
 
 
 def _task_row(db_path: str, task_id: int) -> dict[str, Any]:
@@ -411,6 +412,7 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
     @app.put("/api/settings")
     async def put_settings(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
         c: AppContext = request.app.state.ctx
+        before = c.settings.load()
         try:
             c.settings.save(payload)
         except ValidationError as exc:
@@ -421,6 +423,12 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
             raise HTTPException(status_code=422, detail="；".join(parts)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        after = c.settings.load()
+        if (before.exclude_patterns, before.media_roots) != (after.exclude_patterns, after.media_roots):
+            try:
+                c.scanner.apply_exclusions()
+            except Exception:  # noqa: BLE001
+                log.exception("应用排除规则失败")
         c.notify_queue()
         return _settings_payload(c)
 
@@ -575,6 +583,9 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
                 raise HTTPException(status_code=409, detail="任务已完成，如需重新生成请在媒体库中重新加入队列")
             if not os.path.isfile(row["video_path"]):
                 raise HTTPException(status_code=409, detail="源文件不存在，无法重试")
+            settings = c.settings.load()
+            if is_excluded(row["video_path"], settings.exclude_patterns, settings.media_roots):
+                raise HTTPException(status_code=403, detail="该路径已被排除规则忽略")
             conn.execute(
                 "UPDATE tasks SET status = 'queued', stage = 'probe', error = '', message = '等待重试', "
                 "progress = 0, attempts = 0, started_at = NULL, finished_at = NULL, cancel_requested = 0, "
