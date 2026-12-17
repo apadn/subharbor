@@ -44,17 +44,37 @@ def test_looks_like_chinese_subtitles_tolerates_single_japanese_sign_frame():
     assert hb.looks_like_chinese_subtitles(frames) is True
 
 
+def test_pick_speech_timestamps_prefers_dialogue_middles():
+    segments = [(0.0, 30.0), (100.0, 104.0), (200.0, 210.0), (400.0, 404.0), (1500.0, 1600.0)]
+    picked = hb.pick_speech_timestamps(segments, 1000)
+    # 窗口 80-880 秒：0-30 与 1500+ 被裁掉，100-104 等片段取中点
+    assert picked == [102.0, 205.0, 402.0]
+    assert hb.pick_speech_timestamps([], 1000) == []
+    assert hb.pick_speech_timestamps([(0.0, 5.0)], 10) == [2.75]
+
+
+def test_pick_speech_timestamps_spreads_over_many_segments():
+    segments = [(100.0 + i * 20.0, 104.0 + i * 20.0) for i in range(20)]
+    picked = hb.pick_speech_timestamps(segments, 1000)
+    assert len(picked) == hb.SAMPLE_COUNT
+    assert picked == sorted(picked)
+    assert picked[0] == 102.0 and picked[-1] == 482.0
+
+
 def test_cached_probe_result():
     fp = "123:456"
+    assert hb.cached_probe_result(hb.probe_cache_value(fp, True), fp) is True
+    assert hb.cached_probe_result(hb.probe_cache_value(fp, False), fp) is False
+    assert hb.cached_probe_result(f"{fp}|no", fp) is None
     assert hb.cached_probe_result(f"{fp}|zh", fp) is True
-    assert hb.cached_probe_result(f"{fp}|no", fp) is False
     assert hb.cached_probe_result(f"{fp}|zh", "999:1") is None
     assert hb.cached_probe_result("", fp) is None
-    assert hb.cached_probe_result(f"{fp}|bad", fp) is None
+    assert hb.cached_probe_result(f"{hb.PROBE_VERSION}|{fp}|bad", fp) is None
 
 
 def test_has_chinese_hard_subtitle_runs_ocr(monkeypatch):
     monkeypatch.setattr(hb, "ocr_available", lambda: True)
+    monkeypatch.setattr(hb, "speech_segments", lambda path: [])
     monkeypatch.setattr(hb, "_extract_crop", lambda video, ts, timeout=10: b"img")
     outputs = iter([
         ["我的职责就是当人类遭遇灾难的时候代人受过"], [], ["住手啊！"],
@@ -64,8 +84,28 @@ def test_has_chinese_hard_subtitle_runs_ocr(monkeypatch):
     assert hb.has_chinese_hard_subtitle("/fake/video.mkv", duration=1000) is True
 
 
+def test_has_chinese_hard_subtitle_samples_speech_segments(monkeypatch):
+    monkeypatch.setattr(hb, "ocr_available", lambda: True)
+    monkeypatch.setattr(
+        hb, "speech_segments",
+        lambda path: [(100.0, 104.0), (200.0, 210.0), (300.0, 304.0)],
+    )
+    used: list[float] = []
+
+    def extract(video, ts, timeout=10):
+        used.append(ts)
+        return b"img"
+
+    outputs = iter([[], ["会首大人"], ["听得到吗"]])
+    monkeypatch.setattr(hb, "_extract_crop", extract)
+    monkeypatch.setattr(hb, "_ocr_image", lambda data: next(outputs))
+    assert hb.has_chinese_hard_subtitle("/fake/video.mkv", duration=1000) is True
+    assert used == [102.0, 205.0, 302.0]
+
+
 def test_has_chinese_hard_subtitle_returns_false_on_failed_frames(monkeypatch):
     monkeypatch.setattr(hb, "ocr_available", lambda: True)
+    monkeypatch.setattr(hb, "speech_segments", lambda path: [])
     monkeypatch.setattr(hb, "_extract_crop", lambda video, ts, timeout=10: None)
     called = []
     monkeypatch.setattr(hb, "_ocr_image", lambda data: called.append(data) or [])

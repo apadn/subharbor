@@ -228,7 +228,7 @@ class SubtitlePipeline:
             with db.session(self.ctx.db_path) as conn:
                 conn.execute(
                     "UPDATE media SET hard_probe = ? WHERE path = ?",
-                    (f"{fp}|{'zh' if hit else 'no'}", video),
+                    (hard_subtitle.probe_cache_value(fp, hit), video),
                 )
         return hit
 
