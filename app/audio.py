@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
 import subprocess
+import tempfile
 import time
 import wave
 from dataclasses import dataclass, field
@@ -13,6 +15,8 @@ from pathlib import Path
 from typing import Callable
 
 from .config import ffmpeg_bin
+
+log = logging.getLogger("subharbor.audio")
 
 DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)")
 AUDIO_STREAM_RE = re.compile(r"Stream #\d+:\d+[^\n]*?:\s*Audio:", re.I)
@@ -40,6 +44,10 @@ CHINESE_TITLE_RE = re.compile(
 
 class AudioError(Exception):
     """ffmpeg 处理失败。"""
+
+
+class FfmpegProcessError(AudioError):
+    """ffmpeg 以非零状态退出（输出可能只写了一部分）。"""
 
 
 class AudioAborted(AudioError):
@@ -194,46 +202,158 @@ def probe_media(path: str) -> MediaInfo:
     return info
 
 
+def _tail_text(file_obj, limit: int = 8192) -> str:
+    try:
+        file_obj.flush()
+        size = file_obj.seek(0, os.SEEK_END)
+        file_obj.seek(max(0, size - limit))
+        return _decode(file_obj.read())
+    except OSError:
+        return ""
+
+
+def _read_new_output(file_obj, offset: int) -> tuple[bytes, int]:
+    file_obj.flush()
+    size = file_obj.seek(0, os.SEEK_END)
+    if size <= offset:
+        return b"", offset
+    file_obj.seek(offset)
+    return file_obj.read(size - offset), size
+
+
+def _parse_progress_seconds(line: bytes) -> float | None:
+    """解析 ffmpeg -progress 输出里的已处理时长。"""
+    if line.startswith(b"out_time_us=") or line.startswith(b"out_time_ms="):
+        try:
+            return max(0.0, int(line.split(b"=", 1)[1].strip()) / 1_000_000.0)
+        except ValueError:
+            return None
+    if line.startswith(b"out_time="):
+        raw = line.split(b"=", 1)[1].strip().decode("ascii", "ignore")
+        m = re.match(r"(\d+):(\d{2}):(\d{2}(?:\.\d+)?)", raw)
+        if m:
+            return max(0.0, int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)))
+    return None
+
+
 def run_ffmpeg(
     cmd: list[str],
     *,
     timeout: float,
     abort_check: Callable[[], str | None] | None = None,
+    on_progress: Callable[[float], None] | None = None,
+    total_duration: float = 0.0,
+    stall_timeout: float = 0.0,
 ) -> None:
-    """运行 ffmpeg 并支持协作式中止。abort_check 返回 'cancel' / 'stop' / None。"""
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            creationflags=_flags(),
-        )
-    except FileNotFoundError as exc:
-        raise AudioError("未找到 ffmpeg，请确认镜像内已安装或在 SUBHARBOR_FFMPEG_BIN 指定路径") from exc
+    """运行 ffmpeg 并支持协作式中止、进度回报与无进展检测。
 
-    start = time.monotonic()
+    输出重定向到临时文件而不是管道：损坏片源可能刷出大量错误日志，管道写满后
+    ffmpeg 会阻塞在写入上，父进程却一直等它退出，形成死锁。读写分别打开独立
+    的文件句柄，避免父子进程共享文件偏移互相干扰。stall_timeout 在子进程持续
+    没有产生任何进度输出时中止它。
+    """
+    out_path = err_path = ""
+    handles: list = []
     try:
-        while proc.poll() is None:
-            if abort_check is not None:
-                reason = abort_check()
-                if reason:
+        try:
+            fd, out_path = tempfile.mkstemp(prefix="subharbor-ffmpeg-out-")
+            os.close(fd)
+            fd, err_path = tempfile.mkstemp(prefix="subharbor-ffmpeg-err-")
+            os.close(fd)
+            out_w = open(out_path, "wb")
+            err_w = open(err_path, "wb")
+            out_r = open(out_path, "rb")
+            err_r = open(err_path, "rb")
+            handles = [out_w, err_w, out_r, err_r]
+        except OSError as exc:
+            raise AudioError(f"无法创建临时文件：{exc}") from exc
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=out_w,
+                stderr=err_w,
+                creationflags=_flags(),
+            )
+        except FileNotFoundError as exc:
+            raise AudioError("未找到 ffmpeg，请确认镜像内已安装或在 SUBHARBOR_FFMPEG_BIN 指定路径") from exc
+
+        start = time.monotonic()
+        last_activity = start
+        last_report = start
+        out_pos = 0
+        pending = b""
+        last_frac = -1.0
+        try:
+            while proc.poll() is None:
+                if abort_check is not None:
+                    reason = abort_check()
+                    if reason:
+                        proc.kill()
+                        proc.wait()
+                        raise AudioAborted(reason)
+                now = time.monotonic()
+                if now - start > timeout:
                     proc.kill()
-                    proc.communicate()
-                    raise AudioAborted(reason)
-            if time.monotonic() - start > timeout:
+                    proc.wait()
+                    raise AudioError("ffmpeg 处理超时")
+                if on_progress is not None or stall_timeout > 0:
+                    chunk, out_pos = _read_new_output(out_r, out_pos)
+                    if chunk:
+                        pending += chunk
+                        *lines, pending = pending.split(b"\n")
+                        if pending:
+                            last_activity = now
+                        for line in lines:
+                            line = line.strip()
+                            if not line:
+                                continue
+                            last_activity = now
+                            if line == b"progress=end":
+                                if on_progress is not None and last_frac < 1.0:
+                                    last_frac = 1.0
+                                    last_report = now
+                                    on_progress(1.0)
+                                continue
+                            if on_progress is None or total_duration <= 0:
+                                continue
+                            seconds = _parse_progress_seconds(line)
+                            if seconds is None:
+                                continue
+                            frac = min(1.0, max(0.0, seconds / total_duration))
+                            if (last_frac < 0 or now - last_report >= 1.0) and abs(frac - last_frac) >= 0.001:
+                                last_report = now
+                                last_frac = frac
+                                on_progress(frac)
+                    if stall_timeout > 0 and now - last_activity > stall_timeout:
+                        proc.kill()
+                        proc.wait()
+                        raise AudioError(f"ffmpeg 超过 {int(stall_timeout)} 秒没有任何进展，已中止")
+                time.sleep(0.2)
+            proc.wait()
+        except BaseException:
+            if proc.poll() is None:
                 proc.kill()
-                proc.communicate()
-                raise AudioError("ffmpeg 处理超时")
-            time.sleep(0.2)
-        _out, err = proc.communicate()
-    except BaseException:
-        if proc.poll() is None:
-            proc.kill()
-        raise
-    if proc.returncode != 0:
-        tail = _decode(err or b"").strip().splitlines()[-3:]
-        raise AudioError("ffmpeg 处理失败：" + " | ".join(tail))
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            raise
+        if proc.returncode != 0:
+            tail = _tail_text(err_r).strip().splitlines()[-3:]
+            raise FfmpegProcessError("ffmpeg 处理失败：" + " | ".join(tail))
+    finally:
+        for handle in handles:
+            try:
+                handle.close()
+            except OSError:
+                pass
+        for path in (out_path, err_path):
+            if path:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
 
 
 def extract_audio(
@@ -243,13 +363,22 @@ def extract_audio(
     sample_rate: int = 16000,
     timeout: float = 3600,
     abort_check: Callable[[], str | None] | None = None,
+    on_progress: Callable[[float], None] | None = None,
+    total_duration: float = 0.0,
+    stall_timeout: float = 180.0,
 ) -> str:
-    """抽取第一条音轨为 16k 单声道 16bit WAV。先写临时文件再原子替换。"""
+    """抽取第一条音轨为 16k 单声道 16bit WAV。先写临时文件再原子替换。
+
+    片源音轨有局部损坏时 ffmpeg 可能解码出错后非零退出，只要已写出可用的
+    音频就保留已完成的部分继续后续流程，而不是让整个任务失败。
+    """
     target = Path(wav_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(target.stem + ".partial.wav")
     cmd = [
-        ffmpeg_bin(), "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+        ffmpeg_bin(), "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-y",
+        "-progress", "pipe:1",
+        "-fflags", "+discardcorrupt", "-err_detect", "ignore_err",
         "-i", str(video_path),
         "-vn", "-sn", "-dn",
         "-ac", "1", "-ar", str(sample_rate), "-c:a", "pcm_s16le",
@@ -258,9 +387,29 @@ def extract_audio(
     try:
         if tmp.exists():
             tmp.unlink()
-        run_ffmpeg(cmd, timeout=timeout, abort_check=abort_check)
-        if not tmp.exists() or tmp.stat().st_size <= 44:
+        try:
+            run_ffmpeg(
+                cmd, timeout=timeout, abort_check=abort_check,
+                on_progress=on_progress, total_duration=total_duration,
+                stall_timeout=stall_timeout,
+            )
+        except FfmpegProcessError as exc:
+            if not _has_usable_wav(tmp):
+                raise
+            log.warning("音频抽取过程中出现解码错误，已保留部分音频：%s（%s）", video_path, exc)
+        if not _has_usable_wav(tmp):
             raise AudioError("音频抽取结果为空，视频可能没有可用音轨")
+        if total_duration > 0:
+            try:
+                _c, rate, frames = wav_info(str(tmp))
+                extracted = frames / rate if rate > 0 else 0.0
+            except (OSError, wave.Error, EOFError):
+                extracted = 0.0
+            if extracted > 0 and extracted < total_duration - 3:
+                log.warning(
+                    "音频抽取结果短于视频时长（%.1fs / %.1fs），后半段可能因片源损坏无法解码：%s",
+                    extracted, total_duration, video_path,
+                )
         os.replace(tmp, target)
     finally:
         if tmp.exists():
@@ -269,6 +418,16 @@ def extract_audio(
             except OSError:
                 pass
     return str(target)
+
+
+def _has_usable_wav(path: Path) -> bool:
+    try:
+        if not path.exists() or path.stat().st_size <= 44 + 16000 * 2:
+            return False
+        channels, rate, frames = wav_info(str(path))
+    except (OSError, wave.Error, EOFError):
+        return False
+    return channels == 1 and rate > 0 and frames > 0
 
 
 def format_duration(seconds: float) -> str:

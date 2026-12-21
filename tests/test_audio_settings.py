@@ -199,3 +199,109 @@ class TestSettings:
         assert resolved_model_dir(s, "/data") == os.path.join("/data", "models", "whisper")
         s2 = s.model_copy(update={"whisper_model_dir": "/models/w"})
         assert resolved_model_dir(s2, "/data") == os.path.normpath("/models/w")
+
+
+class TestRunFfmpeg:
+    def test_progress_reported_with_heavy_stderr(self):
+        # 旧实现用管道且不读取，stderr 写满 64KB 就会卡死
+        script = (
+            "import sys, time\n"
+            "for i in range(4000):\n"
+            "    sys.stderr.write('bad packet %d %s\\n' % (i, 'x' * 80))\n"
+            "sys.stderr.flush()\n"
+            "sys.stdout.write('out_time_us=1000000\\n'); sys.stdout.flush()\n"
+            "time.sleep(0.05)\n"
+            "sys.stdout.write('out_time_us=4000000\\n'); sys.stdout.flush()\n"
+            "sys.stdout.write('progress=end\\n'); sys.stdout.flush()\n"
+            "time.sleep(0.8)\n"
+        )
+        progress: list[float] = []
+        audio.run_ffmpeg(
+            [sys.executable, "-c", script], timeout=30,
+            on_progress=progress.append, total_duration=10.0, stall_timeout=5.0,
+        )
+        assert progress == [0.1, 1.0]
+
+    def test_nonzero_exit_reports_stderr_tail(self):
+        script = "import sys; sys.stderr.write('boom detail\\n'); sys.exit(2)"
+        with pytest.raises(AudioError, match="boom detail"):
+            audio.run_ffmpeg([sys.executable, "-c", script], timeout=30)
+
+    def test_stall_detection_aborts_silent_process(self):
+        script = "import time; time.sleep(10)"
+        started = time.monotonic()
+        with pytest.raises(AudioError, match="没有任何进展"):
+            audio.run_ffmpeg(
+                [sys.executable, "-c", script], timeout=30,
+                on_progress=lambda frac: None, total_duration=10.0, stall_timeout=0.6,
+            )
+        assert time.monotonic() - started < 6
+
+    def test_abort_check_kills_process(self):
+        script = "import time; print('start', flush=True); time.sleep(10)"
+        calls = {"n": 0}
+
+        def abort_check():
+            calls["n"] += 1
+            return "cancel" if calls["n"] > 2 else None
+
+        with pytest.raises(AudioAborted):
+            audio.run_ffmpeg(
+                [sys.executable, "-c", script], timeout=30,
+                abort_check=abort_check, on_progress=lambda frac: None,
+                total_duration=10.0, stall_timeout=5.0,
+            )
+
+
+class TestExtractAudioRobustness:
+    def test_command_requests_progress_and_tolerates_corrupt_packets(self, tmp_path, monkeypatch):
+        seen: list[list[str]] = []
+        target = tmp_path / "audio.wav"
+
+        def fake_run(cmd, **kwargs):
+            seen.append(list(cmd))
+            write_wav(Path(cmd[-1]), 2.0)
+
+        monkeypatch.setattr(audio, "run_ffmpeg", fake_run)
+        audio.extract_audio("movie.mkv", str(target))
+        cmd = seen[0]
+        assert "-progress" in cmd and cmd[cmd.index("-progress") + 1] == "pipe:1"
+        assert "-nostats" in cmd
+        assert "-err_detect" in cmd and cmd[cmd.index("-err_detect") + 1] == "ignore_err"
+        assert "+discardcorrupt" in cmd
+        assert target.exists()
+
+    def test_partial_audio_kept_when_ffmpeg_exits_nonzero(self, tmp_path, monkeypatch):
+        target = tmp_path / "audio.wav"
+
+        def fake_run(cmd, **kwargs):
+            write_wav(Path(cmd[-1]), 2.0)
+            raise audio.FfmpegProcessError("ffmpeg 处理失败：Invalid data found")
+
+        monkeypatch.setattr(audio, "run_ffmpeg", fake_run)
+        result = audio.extract_audio("movie.mkv", str(target))
+        assert result == str(target)
+        assert wav_duration(result) == pytest.approx(2.0, abs=0.05)
+
+    def test_error_raised_when_partial_output_empty(self, tmp_path, monkeypatch):
+        target = tmp_path / "audio.wav"
+
+        def fake_run(cmd, **kwargs):
+            raise audio.FfmpegProcessError("ffmpeg 处理失败：No such stream")
+
+        monkeypatch.setattr(audio, "run_ffmpeg", fake_run)
+        with pytest.raises(audio.FfmpegProcessError):
+            audio.extract_audio("movie.mkv", str(target))
+        assert not target.exists()
+
+    def test_stall_error_not_swallowed_by_partial_output(self, tmp_path, monkeypatch):
+        target = tmp_path / "audio.wav"
+
+        def fake_run(cmd, **kwargs):
+            write_wav(Path(cmd[-1]), 2.0)
+            raise AudioError("ffmpeg 超过 180 秒没有任何进展，已中止")
+
+        monkeypatch.setattr(audio, "run_ffmpeg", fake_run)
+        with pytest.raises(AudioError, match="没有任何进展"):
+            audio.extract_audio("movie.mkv", str(target))
+        assert not target.exists()

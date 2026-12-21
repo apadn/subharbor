@@ -696,6 +696,8 @@ svg { display: block; flex: none; }
 .task-row .row-main { flex: 1; min-width: 0; }
 .task-row .row-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .task-row .row-top .row-title { flex: 1; }
+.task-row-retry { height: 24px; padding: 0 8px; border-radius: 7px; gap: 4px; font-size: 12px; flex: none; }
+.task-row-retry .icon { width: 12px; height: 12px; }
 .task-progress { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
 .bar { height: 6px; border-radius: 999px; background: var(--bg-input); overflow: hidden; flex: 1; min-width: 40px; }
 .bar-fill { height: 100%; border-radius: 999px; background: var(--accent); transition: width 0.5s cubic-bezier(0.22, 0.8, 0.3, 1); }

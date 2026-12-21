@@ -6,18 +6,18 @@
 
 - **增量扫描**：启动时、定时（默认 30 分钟）或手动扫描媒体目录；按文件大小与修改时间识别新增/变化文件，忽略隐藏目录、`@eaDir`、`#recycle` 等 NAS 系统目录以及自定义排除规则。
 - **中文字幕检测**：查找视频同目录及 `Subs` / `Subtitles` 等字幕子目录中的外挂字幕（文件名与视频名不区分大小写），识别 `zh` / `chs` / `chi` / `zh-CN` / `简体` 等语言标签；无标签时读取字幕内容按中文字符占比判断，支持 SRT / ASS / SSA / VTT 及 UTF-8、GB18030、Big5、UTF-16 编码。同时通过 ffmpeg 识别 MKV / MP4 等容器内嵌的中文字幕轨道（语言标签、轨道标题，或抽取未标注语言文本轨道前段判断内容）；对没有字幕轨的视频，先用语音活动检测定位对白片段并在这些片段与画面下部区域抽帧做 OCR，画面已有中文硬字幕（排除日文假名台词）时跳过转写与翻译。
-- **低资源语音识别**：faster-whisper（CTranslate2 `int8` 量化），纯 CPU 推理；音频按时长分段（默认 600 秒）并逐段落盘检查点。
+- **低资源语音识别**：faster-whisper（CTranslate2 `int8` 量化），纯 CPU 推理；音频按时长分段（默认 600 秒）并逐段落盘检查点。开启 VAD 时先对过轻的段落做自动增益，再按语音段分组（间隙不超过 2.5 秒、拼接不超过 27 秒）分别识别，时间戳映射回原音频时间轴，避免跨长静音拼出超长字幕或时间飘移。
 - **本地翻译**：Ollama 原生接口或 llama.cpp 的 OpenAI 兼容接口；填入服务地址后自动检测本地模型并可选择填入；按条数与字符数分批，输出行数不符时自动对半拆分重试；译文写入 SQLite 缓存，重复台词不重复请求。
 - **访问验证**：密码登录默认开启，首次访问注册管理员账号，登录后可在设置页添加成员、修改密码或关闭登录验证。
-- **任务队列**：并发上限 1–4、优先级、暂停/恢复、取消、失败退避重试；服务重启后自动恢复运行中任务并从检查点续跑。
+- **任务队列**：并发上限 1–4、优先级、暂停/恢复、取消、失败退避重试，失败任务可直接点「重试」重新入队；服务重启后自动恢复运行中任务并从检查点续跑。
 - **单页 Web 界面**：按 SwiftUI 风格设计的桌面侧边栏与移动端底部标签栏，支持浅色 / 深色 / 跟随系统，无外部前端依赖。
 
 ## 工作流程
 
 1. 扫描媒体目录；已有中文字幕（外挂或内嵌）的视频记为 `has_zh`，缺失的进入队列（关闭「自动生成字幕」时只记录不排队）。任务开始前再检测画面硬字幕，命中则记为 `has_zh` 并跳过。
 
-2. ffmpeg 解析媒体信息并抽取 16 kHz 单声道 WAV。
-3. 按 `chunk_seconds` 切分音频，逐块用 Whisper 转写，每块结果写入 `chunks/transcript_XXXX.json`。
+2. ffmpeg 解析媒体信息并抽取 16 kHz 单声道 WAV；抽取过程按已处理时长上报进度，超过 180 秒没有任何进展会中止任务并提示原因；片源音轨局部损坏时跳过坏包，保留已成功解码的音频继续后续流程。
+3. 按 `chunk_seconds` 切分音频，逐块用 Whisper 转写，每块结果写入 `chunks/transcript_XXXX.json`；开启 VAD 时按 10 秒分块自动增益、按语音段分组识别并映射回原时间轴。
 4. 合并字幕文本，按 `translator_batch_size` / `translator_batch_chars` 分批送本地模型翻译，每批写入 `translate/batch_XXXX.json`；原始语音为中文且目标为 `简体中文` 时跳过翻译，直接使用识别文本。
 5. 汇总写出 SRT 到视频同目录：`<视频同名><output_suffix>`，默认 `电影.mkv` → `电影.zh.srt`。
 
@@ -45,7 +45,7 @@
    已有离线镜像包时无需构建，直接导入后启动：
 
    ```bash
-   docker load -i subharbor-1.1.7-linux-amd64.tar
+   docker load -i subharbor-1.1.8-linux-amd64.tar
    docker compose up -d --no-build
    ```
 4. 打开 `http://NAS_IP:8080`，首次访问先注册管理员账号并登录；在「引擎」页下载 Whisper 模型（`small` 约 460 MB），然后到「媒体库」点「立即扫描」。
@@ -110,7 +110,7 @@ llama-server -m qwen2.5-1.5b-instruct-q4_k_m.gguf \
 | `SUBHARBOR_WHISPER_COMPUTE_TYPE` | `int8` | `int8` / `int8_float32` / `float32` |
 | `SUBHARBOR_WHISPER_CPU_THREADS` | `2` | 推理线程数，建议不超过物理核心数的一半 |
 | `SUBHARBOR_WHISPER_BEAM_SIZE` | `1` | 束搜索宽度，越大越慢 |
-| `SUBHARBOR_WHISPER_VAD` | `true` | VAD 静音过滤 |
+| `SUBHARBOR_WHISPER_VAD` | `true` | VAD 静音过滤（按语音段分组转写并保持时间轴对齐） |
 | `SUBHARBOR_WHISPER_LANGUAGE` | `auto` | 识别语言，`auto` 为自动检测 |
 | `SUBHARBOR_WHISPER_INITIAL_PROMPT` | 空 | 初始提示词，可填人名、专有名词 |
 | `SUBHARBOR_WHISPER_MODEL_DIR` | 空 | 自定义模型目录，空则用 `<数据目录>/models/whisper` |
@@ -157,6 +157,7 @@ llama-server -m qwen2.5-1.5b-instruct-q4_k_m.gguf \
 - 服务重启后，`running` 任务退回队列，已完成的音频分段与翻译批次直接复用。
 - 翻译服务不可用、译文格式异常等瞬时错误按 30 秒、60 秒、120 秒……（上限 600 秒）退避重试，达到 `task_max_attempts` 后标记失败。
 - 文件不存在、无音轨、媒体损坏、时长为 0、无有效语音、目录不可写等永久错误直接失败，不重试。
+- 提取音频时 ffmpeg 的错误输出写入临时文件而非管道，损坏片源刷出大量解码错误不会把进程卡死；抽取输出按 `-progress` 实时上报，进度长期不动即判定无进展并中止。
 - 任务成功后清理工作目录；`keep_temp_files` 设为 `true` 可保留。
 
 ## API
@@ -214,8 +215,8 @@ python -m venv .venv
 
 ## 验证范围与已知限制
 
-- 镜像 `ghcr.io/apadn/subharbor:1.1.7`（同 `:latest`，约 1.7 GB）在 Windows Docker Desktop（WSL2，linux/amd64）上构建并启动验证：健康检查通过；对白稀疏的硬字幕剧集（《灵笼》S01E11，4K HEVC、无字幕轨）按语音段抽帧 OCR 命中（中文帧 3/4，约 30 秒），任务标记「画面字幕」并跳过、未生成字幕文件；《夏目友人帐》硬字幕仍命中（4/4）；带对白无字幕合成样本未误判（0/3）；旧版命中缓存继续有效并保持「画面字幕」状态，旧版未命中缓存自动重检；登录、模型检测、排除规则、内嵌/外挂字幕等沿用 1.1.6 验证；离线包为 `dist/subharbor-1.1.7-linux-amd64.tar`（约 437 MB）。
-- 未在真实 Ollama / llama.cpp 上跑完整端到端翻译：翻译请求、状态探测与界面联调使用本地模拟 Ollama HTTP 服务验证；Whisper 已用真实 faster-whisper-small 权重验证离线加载，未跑完整音频转写流水线。
+- 镜像 `ghcr.io/apadn/subharbor:1.1.8`（同 `:latest`，约 1.7 GB）在 Windows Docker Desktop（WSL2，linux/amd64）上构建并启动验证：健康检查与版本号正常；挂载本地 faster-whisper-small 模型运行 60 秒粤语对白视频，容器内完成「提取音频 → 分段 → VAD 分组识别 → 写 SRT」全流程（约 20 秒），生成 13 条中文字幕，时间轴与对白位置一致，识别语言为中文；抽取 30 秒合成视频时保留已解码的 21 秒音频并记录时长不足警告；无音轨视频任务按预期失败；失败任务行与详情面板均显示「重试」按钮，点击后重新入队且不跳转页面，详情面板运行状态切换无报错；登录、模型检测、排除规则、内嵌/外挂字幕、画面硬字幕等沿用 1.1.7 验证；离线包为 `dist/subharbor-1.1.8-linux-amd64.tar`（约 437 MB）。
+- 翻译请求、状态探测与界面联调使用本地模拟 Ollama HTTP 服务验证；Whisper 使用真实 faster-whisper-small 权重在容器内跑通 60 秒对白完整流水线，未跑整部电影的全流程转写与翻译。
 - 镜像面向 `linux/amd64`，未在 ARM64 NAS 上验证。
 - 仅支持 CPU 推理，不启用 CUDA / OpenVINO。
 - 密码登录、注册、改密与模型自动检测已在真实服务上完成浏览器走查（桌面 + 移动端，Ollama 与 llama.cpp 检测走本地模拟服务），见 `docs/screenshots/auth-*.png`、`engine-0*.png`。

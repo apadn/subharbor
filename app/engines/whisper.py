@@ -6,9 +6,12 @@ import logging
 import os
 import threading
 import time
+import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 from ..config import Settings, resolved_model_dir
 from .base import AbortCheck, ProgressCallback, Transcriber, TranscribeResult, TranscriptSegment
@@ -27,6 +30,79 @@ MODEL_LABELS = {
 _MODEL_CACHE: dict[tuple, Any] = {}
 _MODEL_LOCKS: dict[tuple, threading.Lock] = {}
 _CACHE_LOCK = threading.Lock()
+
+# 语音段检测与分组参数：先做分块自动增益，避免轻声对白被 VAD 漏检；
+# 语音段按时间间隙拆组，各组独立识别后再映射回原始时间轴，避免跨大段静音拼出超长字幕。
+_AUDIO_RATE = 16000
+_AGC_BLOCK_SECONDS = 10.0
+_AGC_TARGET_DB = -20.0
+_AGC_MAX_GAIN = 12.0
+_VAD_THRESHOLD = 0.25
+_VAD_NEG_THRESHOLD = 0.15
+_VAD_MIN_SILENCE_MS = 500
+_VAD_SPEECH_PAD_MS = 500
+_VAD_MAX_SPEECH_SECONDS = 26.0
+_GROUP_MAX_SECONDS = 27.0
+_GROUP_MAX_GAP_SECONDS = 2.5
+
+
+def _load_wav_pcm16(path: str | os.PathLike) -> np.ndarray | None:
+    """读取 16kHz 单声道 16bit WAV 并转成 [-1, 1] 浮点数组；格式不符或读取失败返回 None。"""
+    try:
+        with wave.open(str(path), "rb") as reader:
+            if (
+                reader.getframerate() != _AUDIO_RATE
+                or reader.getnchannels() != 1
+                or reader.getsampwidth() != 2
+            ):
+                return None
+            raw = reader.readframes(reader.getnframes())
+    except (OSError, wave.Error, EOFError):
+        return None
+    if not raw:
+        return None
+    return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+
+
+def _normalize_levels(audio: np.ndarray) -> np.ndarray:
+    """按 10 秒分块做自动增益，把过轻的段落拉到可检测电平，同时避免削波。"""
+    block = int(_AGC_BLOCK_SECONDS * _AUDIO_RATE)
+    target = 10 ** (_AGC_TARGET_DB / 20.0)
+    out = np.empty_like(audio)
+    for start in range(0, len(audio), block):
+        piece = audio[start:start + block]
+        if not len(piece):
+            continue
+        rms = float(np.sqrt(np.mean(np.square(piece, dtype=np.float64))))
+        gain = min(_AGC_MAX_GAIN, target / max(rms, 1e-6))
+        peak = float(np.max(np.abs(piece)))
+        if peak > 0:
+            gain = min(gain, 0.99 / peak)
+        out[start:start + block] = np.clip(piece * gain, -1.0, 1.0)
+    return out
+
+
+def _split_speech_groups(
+    chunks: list[dict], *, max_group_samples: int, max_gap_samples: int
+) -> list[list[dict]]:
+    """把语音段按最大拼接时长与最大间隙分组，返回分组列表。"""
+    groups: list[list[dict]] = []
+    current: list[dict] = []
+    current_len = 0
+    prev_end: int | None = None
+    for chunk in chunks:
+        length = int(chunk["end"]) - int(chunk["start"])
+        gap = int(chunk["start"]) - prev_end if prev_end is not None else 0
+        if current and (current_len + length > max_group_samples or gap > max_gap_samples):
+            groups.append(current)
+            current = []
+            current_len = 0
+        current.append(chunk)
+        current_len += length
+        prev_end = int(chunk["end"])
+    if current:
+        groups.append(current)
+    return groups
 
 
 @dataclass(frozen=True)
@@ -246,6 +322,141 @@ class WhisperEngine(Transcriber):
         model, lock = self._get_runtime()
         cfg = self.cfg
         language = None if cfg.language in ("", "auto") else cfg.language
+        with lock:
+            if cfg.vad:
+                audio = _load_wav_pcm16(audio_path)
+                if audio is not None:
+                    try:
+                        from faster_whisper.vad import (
+                            SpeechTimestampsMap, VadOptions, get_speech_timestamps,
+                        )
+                    except ImportError:
+                        pass
+                    else:
+                        return self._transcribe_with_vad(
+                            model, audio, language, on_progress, abort_check,
+                            get_speech_timestamps, VadOptions, SpeechTimestampsMap,
+                        )
+            return self._transcribe_direct(model, audio_path, language, on_progress, abort_check)
+
+    def _transcribe_with_vad(
+        self,
+        model: Any,
+        audio: np.ndarray,
+        language: str | None,
+        on_progress: ProgressCallback | None,
+        abort_check: AbortCheck | None,
+        get_speech_timestamps: Any,
+        vad_options_cls: Any,
+        timestamps_map_cls: Any,
+    ) -> TranscribeResult:
+        cfg = self.cfg
+        normalized = _normalize_levels(audio)
+        try:
+            options = vad_options_cls(
+                threshold=_VAD_THRESHOLD,
+                neg_threshold=_VAD_NEG_THRESHOLD,
+                min_silence_duration_ms=_VAD_MIN_SILENCE_MS,
+                speech_pad_ms=_VAD_SPEECH_PAD_MS,
+                max_speech_duration_s=_VAD_MAX_SPEECH_SECONDS,
+            )
+        except TypeError:
+            # 旧版 VadOptions 没有 neg_threshold
+            options = vad_options_cls(
+                threshold=_VAD_THRESHOLD,
+                min_silence_duration_ms=_VAD_MIN_SILENCE_MS,
+                speech_pad_ms=_VAD_SPEECH_PAD_MS,
+                max_speech_duration_s=_VAD_MAX_SPEECH_SECONDS,
+            )
+        chunks = get_speech_timestamps(normalized, options)
+        if not chunks:
+            if on_progress is not None:
+                on_progress(1.0, "")
+            return TranscribeResult(segments=[], language=language or "", language_probability=0.0)
+        groups = _split_speech_groups(
+            chunks,
+            max_group_samples=int(_GROUP_MAX_SECONDS * _AUDIO_RATE),
+            max_gap_samples=int(_GROUP_MAX_GAP_SECONDS * _AUDIO_RATE),
+        )
+        total_samples = max(1, len(normalized))
+        segments_out: list[TranscriptSegment] = []
+        detected = language or ""
+        language_probability = 0.0
+        if not detected:
+            detect_fn = getattr(model, "detect_language", None)
+            if callable(detect_fn):
+                # 单个语音组可能很短，自动检测语言时用前 30 秒语音拼接样本更稳
+                limit = int(30.0 * _AUDIO_RATE)
+                parts: list[np.ndarray] = []
+                collected = 0
+                for group in groups:
+                    for chunk in group:
+                        piece = normalized[int(chunk["start"]):int(chunk["end"])]
+                        parts.append(piece)
+                        collected += len(piece)
+                        if collected >= limit:
+                            break
+                    if collected >= limit:
+                        break
+                sample = np.concatenate(parts)[:limit] if parts else normalized[:limit]
+                try:
+                    lang, prob, _ = detect_fn(audio=sample)
+                except Exception:  # noqa: BLE001
+                    log.exception("Whisper 语言检测失败，回退到首段检测")
+                else:
+                    if lang:
+                        detected = str(lang)
+                        language_probability = float(prob or 0.0)
+        for index, group in enumerate(groups):
+            if abort_check is not None:
+                abort_check()
+            piece = np.concatenate([normalized[int(c["start"]):int(c["end"])] for c in group])
+            kwargs: dict[str, Any] = {
+                "language": detected or None,
+                "beam_size": cfg.beam_size,
+                "vad_filter": False,
+                "condition_on_previous_text": False,
+                "temperature": 0.0,
+            }
+            if cfg.initial_prompt:
+                kwargs["initial_prompt"] = cfg.initial_prompt
+            segs, info = model.transcribe(piece, **kwargs)
+            if index == 0 and language_probability <= 0.0:
+                language_probability = float(getattr(info, "language_probability", 0.0) or 0.0)
+            if not detected:
+                detected = str(getattr(info, "language", "") or "")
+            ts_map = timestamps_map_cls(group, _AUDIO_RATE)
+            last_text = ""
+            for seg in segs:
+                if abort_check is not None:
+                    abort_check()
+                text = (getattr(seg, "text", "") or "").strip()
+                if not text:
+                    continue
+                start = max(0.0, float(ts_map.get_original_time(float(seg.start))))
+                end = float(ts_map.get_original_time(float(seg.end), is_end=True))
+                segments_out.append(
+                    TranscriptSegment(start=start, end=max(start + 0.05, end), text=text)
+                )
+                last_text = text
+            if on_progress is not None:
+                frac = min(1.0, max(0.0, float(group[-1]["end"]) / total_samples))
+                on_progress(frac, last_text)
+        if on_progress is not None:
+            on_progress(1.0, "")
+        return TranscribeResult(
+            segments=segments_out, language=detected, language_probability=language_probability,
+        )
+
+    def _transcribe_direct(
+        self,
+        model: Any,
+        audio_path: str,
+        language: str | None,
+        on_progress: ProgressCallback | None,
+        abort_check: AbortCheck | None,
+    ) -> TranscribeResult:
+        cfg = self.cfg
         kwargs: dict[str, Any] = {
             "language": language,
             "beam_size": cfg.beam_size,
@@ -259,28 +470,27 @@ class WhisperEngine(Transcriber):
             kwargs["initial_prompt"] = cfg.initial_prompt
 
         segments_out: list[TranscriptSegment] = []
-        with lock:
-            segments, info = model.transcribe(audio_path, **kwargs)
-            duration = float(getattr(info, "duration", 0.0) or 0.0)
-            last_report = 0.0
-            for seg in segments:
-                if abort_check is not None:
-                    abort_check()
-                text = (getattr(seg, "text", "") or "").strip()
-                if text:
-                    segments_out.append(
-                        TranscriptSegment(start=float(seg.start), end=float(seg.end), text=text)
-                    )
-                if on_progress is not None:
-                    now = time.monotonic()
-                    if now - last_report >= 0.5:
-                        last_report = now
-                        frac = 0.0
-                        if duration > 0:
-                            frac = min(1.0, max(0.0, float(seg.end) / duration))
-                        on_progress(frac, text)
+        segments, info = model.transcribe(audio_path, **kwargs)
+        duration = float(getattr(info, "duration", 0.0) or 0.0)
+        last_report = 0.0
+        for seg in segments:
+            if abort_check is not None:
+                abort_check()
+            text = (getattr(seg, "text", "") or "").strip()
+            if text:
+                segments_out.append(
+                    TranscriptSegment(start=float(seg.start), end=float(seg.end), text=text)
+                )
             if on_progress is not None:
-                on_progress(1.0, "")
+                now = time.monotonic()
+                if now - last_report >= 0.5:
+                    last_report = now
+                    frac = 0.0
+                    if duration > 0:
+                        frac = min(1.0, max(0.0, float(seg.end) / duration))
+                    on_progress(frac, text)
+        if on_progress is not None:
+            on_progress(1.0, "")
         return TranscribeResult(
             segments=segments_out,
             language=str(getattr(info, "language", "") or ""),

@@ -321,7 +321,7 @@ function sidebarHtml() {
     return `<a class="side-item ${active ? "active" : ""}" href="${item.hash}" ${active ? 'aria-current="page"' : ""}>${icon(item.icon, 18)}<span class="side-item-label">${item.label}</span>${badge}</a>`;
   }).join("");
   const eng = sideEngineSummary();
-  const version = (state.dashboard && state.dashboard.version) || "1.1.7";
+  const version = (state.dashboard && state.dashboard.version) || "1.1.8";
   const user = state.auth.enabled && state.auth.authenticated ? state.auth.user : null;
   const account = user
     ? `<div class="side-account">
@@ -453,6 +453,9 @@ function taskRowHtml(t) {
   else if (t.status === "queued") sub = t.message || "等待处理";
   else if (t.status === "done") sub = `${t.output_path ? "已生成 " + shortDir(t.output_path) : "已完成"}${t.segment_total ? ` · ${t.segment_total} 条` : ""}`;
   else sub = t.message || shortDir(t.dir);
+  const retry = t.status === "failed"
+    ? `<button type="button" class="btn btn-sm task-row-retry" data-action="task-retry" data-id="${t.id}" title="重新加入队列">${icon("retry", 12)}重试</button>`
+    : "";
   return `<div class="list-row task-row" role="button" tabindex="0" data-action="open-task" data-id="${t.id}">
     <div class="row-icon tone-${info.tone}">${icon(t.status === "done" ? "check" : t.status === "failed" ? "alert" : "film", 18)}</div>
     <div class="row-main">
@@ -464,7 +467,7 @@ function taskRowHtml(t) {
       <div class="row-sub${subCls}">${esc(sub)}</div>
       ${running ? `<div class="task-progress"><div class="bar"><div class="bar-fill" style="width:${p}%"></div></div><span class="task-pct">${p}%</span></div>` : ""}
     </div>
-    <div class="row-end"><span class="row-time">${fmtRelative(t.updated_at)}</span>${icon("chevronRight", 15)}</div>
+    <div class="row-end">${retry}<span class="row-time">${fmtRelative(t.updated_at)}</span>${icon("chevronRight", 15)}</div>
   </div>`;
 }
 
@@ -1195,7 +1198,7 @@ function viewSettings() {
   const f = state.form;
   if (!f) return loadingBlock("正在加载设置…");
   const res = (state.settingsPayload && state.settingsPayload.resolved) || {};
-  const version = (state.dashboard && state.dashboard.version) || "1.1.7";
+  const version = (state.dashboard && state.dashboard.version) || "1.1.8";
   const rootsLocked = locked("media_roots");
   const roots = f.media_roots || [];
   const rootsHtml = roots.length
@@ -1311,16 +1314,7 @@ function sheetActionsHtml(t) {
   return `${btn("task-delete", "btn-ghost", "trash", "删除记录")}<span class="spacer"></span><button class="btn btn-primary" data-action="close-sheet">完成</button>`;
 }
 
-function renderSheet() {
-  const root = $id("sheet-root");
-  if (!root) return;
-  const t = state.taskDetail;
-  if (!t || state.route.taskId !== t.id) { root.innerHTML = ""; return; }
-  const prevBody = root.querySelector(".sheet-body");
-  const prevScroll = prevBody ? prevBody.scrollTop : 0;
-  const prevPre = root.querySelector(".srt-preview");
-  const prevPreScroll = prevPre ? prevPre.scrollTop : 0;
-
+function sheetParts(t) {
   const info = statusInfo(t.status);
   const p = Math.round((t.progress || 0) * 100);
   const now = Date.now() / 1000;
@@ -1331,27 +1325,21 @@ function renderSheet() {
   else if (t.status === "failed") notice = `<div class="error-box">${icon("alert", 16)}<span>任务失败，暂无更多错误信息</span></div>`;
   else if (t.status === "canceled") notice = `<div class="info-box">${icon("info", 16)}<span>任务已取消。已完成的音频分块与翻译检查点已保留，重试时会从断点继续。</span></div>`;
   else if (t.status === "queued") notice = `<div class="info-box">${icon("clock", 16)}<span>${esc(t.message || "等待处理")}</span></div>`;
-
-  root.innerHTML = `<div class="sheet-backdrop" data-dismiss="sheet">
-    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
-      <div class="sheet-grabber"></div>
-      <div class="sheet-head">
-        <div class="row-icon tone-${info.tone}">${icon(t.status === "done" ? "check" : "film", 18)}</div>
-        <div class="sheet-title-wrap">
-          <div class="sheet-title" id="sheet-title">${esc(t.video_name)}</div>
-          <div class="sheet-sub">${esc(t.dir)}</div>
-        </div>
-        <button class="sheet-close" data-action="close-sheet" aria-label="关闭">${icon("x", 16)}</button>
-      </div>
-      <div class="sheet-body">
-        <div class="row-between" style="gap:8px;flex-wrap:wrap">
+  const running = t.status === "running";
+  const progress = running
+    ? `<div><div class="task-progress"><div class="bar"><div class="bar-fill" style="width:${p}%"></div></div><span class="task-pct">${p}%</span></div><div class="task-msg" style="white-space:normal">${esc(t.message || "处理中…")}</div></div>`
+    : "";
+  const subtitle = subtitleSectionHtml(t);
+  return {
+    "head-icon": `<div class="row-icon tone-${info.tone}" data-part="head-icon">${icon(t.status === "done" ? "check" : "film", 18)}</div>`,
+    status: `<div class="row-between" data-part="status" style="gap:8px;flex-wrap:wrap">
           <div class="row">${statusPill(t.status)}<span class="field-hint">${t.attempts ? `已尝试 ${t.attempts} 次` : "尚未开始"}</span></div>
           <span class="field-hint">更新于 ${fmtRelative(t.updated_at)}</span>
-        </div>
-        ${renderSteps(t.stage)}
-        ${t.status === "running" ? `<div><div class="task-progress"><div class="bar"><div class="bar-fill" style="width:${p}%"></div></div><span class="task-pct">${p}%</span></div><div class="task-msg" style="white-space:normal">${esc(t.message || "处理中…")}</div></div>` : ""}
-        ${notice}
-        <div>
+        </div>`,
+    steps: `<div data-part="steps">${renderSteps(t.stage)}</div>`,
+    progress: `<div data-part="progress"${running ? "" : " hidden"}>${progress}</div>`,
+    notice: `<div data-part="notice"${notice ? "" : " hidden"}>${notice}</div>`,
+    meta: `<div data-part="meta">
           <div class="sheet-section-title">任务信息</div>
           <div class="meta-grid">
             ${meta("状态", esc(info.label))}
@@ -1369,12 +1357,85 @@ function renderSheet() {
             ${meta("输出文件", t.output_path ? esc(t.output_path) : "—", "full")}
             ${meta("使用引擎", t.engine ? esc(t.engine) : "—", "full mono")}
           </div>
+        </div>`,
+    subtitle: `<div data-part="subtitle"${subtitle ? "" : " hidden"}>${subtitle}</div>`,
+    actions: `<div class="sheet-actions" data-part="actions">${sheetActionsHtml(t)}</div>`,
+  };
+}
+
+const SHEET_PART_KEYS = ["head-icon", "status", "steps", "progress", "notice", "meta", "subtitle", "actions"];
+
+function patchSheet(root, t, parts) {
+  const partEl = (name) => root.querySelector(`[data-part="${name}"]`);
+  // 运行中进度只改数值，保留宽度过渡，避免整块重建
+  const oldProgress = partEl("progress");
+  const live = t.status === "running" && oldProgress && !oldProgress.hidden && oldProgress.querySelector(".task-progress");
+  if (live) {
+    const p = Math.round((t.progress || 0) * 100);
+    const fill = oldProgress.querySelector(".bar-fill");
+    if (fill) fill.style.width = `${p}%`;
+    const pct = oldProgress.querySelector(".task-pct");
+    if (pct) pct.textContent = `${p}%`;
+    const msg = oldProgress.querySelector(".task-msg");
+    if (msg) msg.textContent = t.message || "处理中…";
+  }
+  for (const name of SHEET_PART_KEYS) {
+    if (live && name === "progress") continue;
+    const el = partEl(name);
+    if (!el || el.__sbPartHtml === parts[name]) continue;
+    el.outerHTML = parts[name];
+    const next = partEl(name);
+    if (next) next.__sbPartHtml = parts[name];
+  }
+}
+
+function renderSheet() {
+  const root = $id("sheet-root");
+  if (!root) return;
+  const t = state.taskDetail;
+  if (!t || state.route.taskId !== t.id) {
+    root.innerHTML = "";
+    root.__sheetTaskId = null;
+    return;
+  }
+  const prevBody = root.querySelector(".sheet-body");
+  const prevScroll = prevBody ? prevBody.scrollTop : 0;
+  const prevPre = root.querySelector(".srt-preview");
+  const prevPreScroll = prevPre ? prevPre.scrollTop : 0;
+
+  const parts = sheetParts(t);
+  const existing = root.querySelector(".sheet");
+  if (existing && root.__sheetTaskId === t.id) {
+    patchSheet(root, t, parts);
+  } else {
+    root.__sheetTaskId = t.id;
+    root.innerHTML = `<div class="sheet-backdrop" data-dismiss="sheet">
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+      <div class="sheet-grabber"></div>
+      <div class="sheet-head">
+        ${parts["head-icon"]}
+        <div class="sheet-title-wrap">
+          <div class="sheet-title" id="sheet-title">${esc(t.video_name)}</div>
+          <div class="sheet-sub">${esc(t.dir)}</div>
         </div>
-        ${subtitleSectionHtml(t)}
+        <button class="sheet-close" data-action="close-sheet" aria-label="关闭">${icon("x", 16)}</button>
       </div>
-      <div class="sheet-actions">${sheetActionsHtml(t)}</div>
+      <div class="sheet-body">
+        ${parts.status}
+        ${parts.steps}
+        ${parts.progress}
+        ${parts.notice}
+        ${parts.meta}
+        ${parts.subtitle}
+      </div>
+      ${parts.actions}
     </div>
   </div>`;
+    for (const name of SHEET_PART_KEYS) {
+      const el = root.querySelector(`[data-part="${name}"]`);
+      if (el) el.__sbPartHtml = parts[name];
+    }
+  }
 
   const body = root.querySelector(".sheet-body");
   if (body && prevScroll) body.scrollTop = prevScroll;

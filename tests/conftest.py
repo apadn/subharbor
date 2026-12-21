@@ -151,7 +151,10 @@ def _fake_probe(state: FakeState):
 
 
 def _fake_extract(state: FakeState):
-    def extract(video_path: str, wav_path: str, *, sample_rate: int = 16000, timeout: float = 3600, abort_check=None) -> str:
+    def extract(
+        video_path: str, wav_path: str, *, sample_rate: int = 16000, timeout: float = 3600,
+        abort_check=None, on_progress=None, total_duration: float = 0.0, stall_timeout: float = 180.0,
+    ) -> str:
         state.extract_calls.append(os.path.basename(video_path))
         if state.extract_hook is not None:
             state.extract_hook(video_path, abort_check)
@@ -160,7 +163,11 @@ def _fake_extract(state: FakeState):
             if reason:
                 from app.audio import AudioAborted
                 raise AudioAborted(reason)
+        if on_progress is not None:
+            on_progress(0.5)
         write_wav(Path(wav_path), max(1.0, state.duration_for(video_path)))
+        if on_progress is not None:
+            on_progress(1.0)
         return wav_path
     return extract
 

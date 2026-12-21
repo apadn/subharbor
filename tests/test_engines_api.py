@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import types
+import wave
 from types import SimpleNamespace
 
 import pytest
@@ -26,6 +27,9 @@ class FakeWhisperModel:
     instances: list["FakeWhisperModel"] = []
     init_kwargs: list[dict] = []
     transcribe_kwargs: list[dict] = []
+    detect_language_calls: list = []
+    detect_language_result: tuple = ("ja", 0.98)
+    detect_language_error: Exception | None = None
     fail_with: Exception | None = None
     segments: list[SimpleNamespace] = []
     info: SimpleNamespace = SimpleNamespace(duration=100.0, language="en", language_probability=0.98)
@@ -45,12 +49,21 @@ class FakeWhisperModel:
         FakeWhisperModel.transcribe_kwargs.append({"audio": audio, **kwargs})
         return iter(list(FakeWhisperModel.segments)), FakeWhisperModel.info
 
+    def detect_language(self, audio=None, **kwargs):
+        FakeWhisperModel.detect_language_calls.append(audio)
+        if FakeWhisperModel.detect_language_error is not None:
+            raise FakeWhisperModel.detect_language_error
+        return (*FakeWhisperModel.detect_language_result, [])
+
 
 @pytest.fixture
 def fake_whisper(monkeypatch):
     FakeWhisperModel.instances = []
     FakeWhisperModel.init_kwargs = []
     FakeWhisperModel.transcribe_kwargs = []
+    FakeWhisperModel.detect_language_calls = []
+    FakeWhisperModel.detect_language_result = ("ja", 0.98)
+    FakeWhisperModel.detect_language_error = None
     FakeWhisperModel.fail_with = None
     FakeWhisperModel.info = SimpleNamespace(duration=100.0, language="ja", language_probability=0.98)
     FakeWhisperModel.segments = [
@@ -392,3 +405,166 @@ def test_requirements_pin_av_below_19():
     assert "faster-whisper==1.2.1" in lines
     # faster-whisper 1.2.1 会传 metadata_errors，PyAV 19 已移除该参数
     assert any(line.startswith("av") and "<19" in line for line in lines)
+
+
+# --------------------------------------------------------------------------- VAD 分组转写
+def _write_wav(path, seconds: float, amplitude: float = 0.01, rate: int = 16000) -> None:
+    import numpy as np
+
+    samples = (np.full(int(seconds * rate), amplitude, dtype=np.float32) * 32767).astype("<i2")
+    with wave.open(str(path), "wb") as writer:
+        writer.setnchannels(1)
+        writer.setsampwidth(2)
+        writer.setframerate(rate)
+        writer.writeframes(samples.tobytes())
+
+
+class FakeSpeechTimestampsMap:
+    def __init__(self, chunks, sampling_rate, time_precision=2):
+        self.base = chunks[0]["start"] / sampling_rate
+
+    def get_original_time(self, time, chunk_index=None, is_end=False):
+        return round(self.base + time, 2)
+
+
+def install_fake_vad(monkeypatch, chunks, seen):
+    module = types.ModuleType("faster_whisper.vad")
+
+    class VadOptions:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    def get_speech_timestamps(audio, options=None):
+        seen.append({"audio": audio, "kwargs": getattr(options, "kwargs", {})})
+        return [dict(c) for c in chunks]
+
+    module.VadOptions = VadOptions
+    module.SpeechTimestampsMap = FakeSpeechTimestampsMap
+    module.get_speech_timestamps = get_speech_timestamps
+    monkeypatch.setitem(sys.modules, "faster_whisper.vad", module)
+    return module
+
+
+def test_vad_path_normalizes_groups_and_maps_timestamps(tmp_path, fake_whisper, monkeypatch):
+    wav = tmp_path / "chunk.wav"
+    _write_wav(wav, 8.0, amplitude=0.01)
+    seen: list[dict] = []
+    install_fake_vad(monkeypatch, [
+        {"start": 0, "end": 16000 * 2},
+        {"start": 16000 * 5, "end": 16000 * 7},
+    ], seen)
+
+    engine = WhisperEngine(make_cfg(tmp_path))
+    progress: list[float] = []
+    result = engine.transcribe(str(wav), on_progress=lambda f, t: progress.append(f))
+
+    # VAD 输入经过分块自动增益，振幅被放大
+    assert seen and float(abs(seen[0]["audio"]).max()) > 0.05
+    assert seen[0]["kwargs"]["threshold"] == whisper_mod._VAD_THRESHOLD
+
+    # 间隔 3 秒超过上限，拆成两组分别识别；先用语音样本整体检测语言，再固定给所有组
+    assert len(fake_whisper.detect_language_calls) == 1
+    assert len(fake_whisper.detect_language_calls[0]) == 16000 * 4
+    assert len(fake_whisper.transcribe_kwargs) == 2
+    first, second = fake_whisper.transcribe_kwargs
+    assert not isinstance(first["audio"], str)
+    assert len(first["audio"]) == 16000 * 2
+    assert len(second["audio"]) == 16000 * 2
+    assert first["vad_filter"] is False and second["vad_filter"] is False
+    assert first["language"] == "ja" and second["language"] == "ja"
+
+    assert [(s.start, s.end, s.text) for s in result.segments] == [
+        (0.0, 12.5, "こんにちは"), (13.0, 25.0, "世界"),
+        (5.0, 17.5, "こんにちは"), (18.0, 30.0, "世界"),
+    ]
+    assert result.language == "ja"
+    assert result.language_probability == pytest.approx(0.98)
+    assert progress and progress[-1] == 1.0
+
+
+def test_vad_path_language_detection_falls_back_to_first_group(tmp_path, fake_whisper, monkeypatch):
+    wav = tmp_path / "chunk.wav"
+    _write_wav(wav, 8.0, amplitude=0.01)
+    install_fake_vad(monkeypatch, [
+        {"start": 0, "end": 16000 * 2},
+        {"start": 16000 * 5, "end": 16000 * 7},
+    ], [])
+    fake_whisper.detect_language_error = RuntimeError("detect failed")
+
+    engine = WhisperEngine(make_cfg(tmp_path))
+    result = engine.transcribe(str(wav))
+
+    first, second = fake_whisper.transcribe_kwargs
+    assert first["language"] is None and second["language"] == "ja"
+    assert result.language == "ja"
+    assert result.language_probability == pytest.approx(0.98)
+
+
+def test_vad_path_uses_detected_language_for_all_groups(tmp_path, fake_whisper, monkeypatch):
+    wav = tmp_path / "chunk.wav"
+    _write_wav(wav, 8.0, amplitude=0.01)
+    install_fake_vad(monkeypatch, [
+        {"start": 0, "end": 16000 * 2},
+        {"start": 16000 * 5, "end": 16000 * 7},
+    ], [])
+    fake_whisper.detect_language_result = ("zh", 0.93)
+
+    engine = WhisperEngine(make_cfg(tmp_path))
+    result = engine.transcribe(str(wav))
+
+    assert [call["language"] for call in fake_whisper.transcribe_kwargs] == ["zh", "zh"]
+    assert result.language == "zh"
+    assert result.language_probability == pytest.approx(0.93)
+
+
+def test_vad_path_without_speech_returns_empty(tmp_path, fake_whisper, monkeypatch):
+    wav = tmp_path / "chunk.wav"
+    _write_wav(wav, 3.0, amplitude=0.05)
+    seen: list[dict] = []
+    install_fake_vad(monkeypatch, [], seen)
+
+    engine = WhisperEngine(make_cfg(tmp_path, language="zh"))
+    progress: list[float] = []
+    result = engine.transcribe(str(wav), on_progress=lambda f, t: progress.append(f))
+
+    assert fake_whisper.transcribe_kwargs == []
+    assert result.segments == []
+    assert result.language == "zh"
+    assert progress == [1.0]
+
+
+def test_vad_chunks_grouping_limits():
+    chunks = [
+        {"start": 0, "end": 16000 * 20},
+        {"start": 16000 * 21, "end": 16000 * 25},
+        {"start": 16000 * 26, "end": 16000 * 30},
+        {"start": 16000 * 40, "end": 16000 * 41},
+    ]
+    groups = whisper_mod._split_speech_groups(
+        chunks, max_group_samples=16000 * 27, max_gap_samples=int(16000 * 2.5),
+    )
+    assert [[c["start"] for c in group] for group in groups] == [[0, 16000 * 21], [16000 * 26], [16000 * 40]]
+
+
+def test_normalize_levels_boosts_quiet_audio_and_limits_peak():
+    import numpy as np
+
+    quiet = np.full(16000 * 12, 0.02, dtype=np.float32)
+    boosted = whisper_mod._normalize_levels(quiet)
+    assert float(np.abs(boosted).max()) == pytest.approx(0.1, rel=1e-3)
+    assert float(np.abs(boosted).max()) <= 0.99 + 1e-6
+
+    loud = np.full(16000 * 3, 0.8, dtype=np.float32)
+    attenuated = whisper_mod._normalize_levels(loud)
+    assert float(np.abs(attenuated).max()) <= 0.99 + 1e-6
+
+
+def test_load_wav_rejects_non_16k_mono(tmp_path):
+    stereo = tmp_path / "stereo.wav"
+    with wave.open(str(stereo), "wb") as writer:
+        writer.setnchannels(2)
+        writer.setsampwidth(2)
+        writer.setframerate(16000)
+        writer.writeframes(b"\x00\x00" * 4)
+    assert whisper_mod._load_wav_pcm16(stereo) is None
+    assert whisper_mod._load_wav_pcm16(tmp_path / "missing.wav") is None

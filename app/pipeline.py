@@ -318,13 +318,23 @@ class SubtitlePipeline:
         wav_path = work_dir / "audio.wav"
         chunks_dir = work_dir / "chunks"
         if not (wav_path.exists() and wav_path.stat().st_size > 44):
-            self._update(task_id, stage="audio", progress=0.04, message="提取音频（16kHz 单声道）…")
+            self._update(task_id, stage="audio", progress=0.04, message="提取音频（16kHz 单声道）… 0%")
+
+            def on_audio_progress(frac: float) -> None:
+                control.check()
+                frac = min(1.0, max(0.0, float(frac)))
+                self._update(
+                    task_id, stage="audio", progress=round(0.04 + 0.05 * frac, 4),
+                    message=f"提取音频（16kHz 单声道）… {int(frac * 100)}%",
+                )
+
             audio.extract_audio(
                 video, str(wav_path), sample_rate=16000, timeout=7200,
                 abort_check=control.abort_reason,
+                on_progress=on_audio_progress, total_duration=duration,
             )
         control.check()
-        self._update(task_id, stage="audio", progress=0.08, message="切分音频分段…")
+        self._update(task_id, stage="audio", progress=0.09, message="切分音频分段…")
         chunk_files = self._ensure_chunks(wav_path, chunks_dir, work_dir, chunk_seconds)
         chunk_total = len(chunk_files)
         self._update(task_id, stage="audio", progress=0.10, chunk_total=chunk_total, message=f"音频已切分为 {chunk_total} 段")

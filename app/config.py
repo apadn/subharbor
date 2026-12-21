@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field, field_validator
 from .exclusions import normalize_rule
 
 APP_NAME = "SubHarbor"
-VERSION = "1.1.7"
+VERSION = "1.1.8"
 
 ENV_PREFIX = "SUBHARBOR_"
 DATA_DIR_ENV = "SUBHARBOR_DATA_DIR"
