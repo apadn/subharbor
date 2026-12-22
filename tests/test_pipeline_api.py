@@ -449,6 +449,34 @@ class TestApiAndQueue:
         r = client.post(f"/api/tasks/{t2['id']}/retry")
         assert r.status_code == 409 and "源文件不存在" in r.json()["detail"]
 
+    def test_batch_retry_failed_endpoint(self, env: Env, client):
+        for name in ("bad1.mkv", "bad2.mkv", "bad3.mkv"):
+            env.fake.no_audio_names.add(name)
+            add_video(env, name)
+        add_video(env, "good.mkv")
+        scan(client)
+        for name in ("bad1.mkv", "bad2.mkv", "bad3.mkv"):
+            wait_task(client, find_task(client, name)["id"], ("failed",), timeout=8)
+        wait_task(client, find_task(client, "good.mkv")["id"], ("done",), timeout=10)
+        (env.media / "movies" / "bad3.mkv").unlink()
+
+        assert client.post("/api/queue/pause").status_code == 200
+        resp = client.post("/api/tasks/retry-failed")
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["queued"] == 2 and body["skipped"] == 1
+        assert body["skipped_items"][0]["video_name"] == "bad3.mkv"
+        assert "源文件不存在" in body["skipped_items"][0]["reason"]
+        queued = client.get("/api/tasks", params={"status": "queued"}).json()
+        assert queued["total"] == 2
+        assert all(t["attempts"] == 0 and t["stage"] == "probe" and t["message"] == "等待重试" for t in queued["items"])
+        counts = client.get("/api/tasks").json()["counts"]
+        assert counts["queued"] == 2 and counts["failed"] == 1 and counts["done"] == 1
+        tracked = client.get("/api/media", params={"status": "tracked"}).json()
+        assert tracked["total"] == 2
+        again = client.post("/api/tasks/retry-failed").json()
+        assert again["queued"] == 0 and again["skipped"] == 1
+
     def test_media_enqueue_ignore_and_subtitle_endpoints(self, env: Env, client):
         client.post("/api/queue/pause")
         add_video(env, "m.mkv")

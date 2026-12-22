@@ -321,7 +321,7 @@ function sidebarHtml() {
     return `<a class="side-item ${active ? "active" : ""}" href="${item.hash}" ${active ? 'aria-current="page"' : ""}>${icon(item.icon, 18)}<span class="side-item-label">${item.label}</span>${badge}</a>`;
   }).join("");
   const eng = sideEngineSummary();
-  const version = (state.dashboard && state.dashboard.version) || "1.1.8";
+  const version = (state.dashboard && state.dashboard.version) || "1.1.9";
   const user = state.auth.enabled && state.auth.authenticated ? state.auth.user : null;
   const account = user
     ? `<div class="side-account">
@@ -644,6 +644,27 @@ function taskListBoxHtml() {
   return `<div class="list list-pad">${t.items.map(taskRowHtml).join("")}</div>${more}`;
 }
 
+function patchTaskListLive() {
+  const box = $id("task-list-box");
+  if (!box || !state.tasks.items.length) return;
+  const byId = new Map(state.tasks.items.map((item) => [item.id, item]));
+  for (const row of box.querySelectorAll(".task-row[data-id]")) {
+    const t = byId.get(Number(row.dataset.id));
+    if (!t) continue;
+    if (t.status === "running") {
+      const sub = row.querySelector(".row-sub");
+      if (sub) sub.textContent = t.message || stageLabel(t.stage);
+      const p = Math.round((t.progress || 0) * 100);
+      const fill = row.querySelector(".bar-fill");
+      if (fill) fill.style.width = `${p}%`;
+      const pct = row.querySelector(".task-pct");
+      if (pct) pct.textContent = `${p}%`;
+    }
+    const time = row.querySelector(".row-time");
+    if (time) time.textContent = fmtRelative(t.updated_at);
+  }
+}
+
 function viewTasks() {
   const t = state.tasks;
   const counts = t.counts || (state.dashboard && state.dashboard.queue) || {};
@@ -654,7 +675,9 @@ function viewTasks() {
   const paused = !!(q && q.paused);
   const seg = filters.map(([v, label]) => `<button class="seg-item ${t.status === v ? "active" : ""}" data-action="task-filter" data-status="${v}">${label}<span class="seg-count">${counts[v] ?? 0}</span></button>`).join("");
   const total = counts.all ?? t.total;
+  const failedCount = counts.failed || 0;
   const actions = `
+    ${failedCount > 0 ? `<button class="btn" data-action="retry-failed">${icon("retry", 15)}批量重试 (${failedCount})</button>` : ""}
     <button class="btn ${paused ? "btn-primary" : ""}" data-action="toggle-queue" ${q ? "" : "disabled"}>${icon(paused ? "play" : "pause", 15)}${paused ? "恢复队列" : "暂停队列"}</button>
     ${(counts.done || 0) > 0 ? `<button class="btn btn-ghost" data-action="clear-tasks" data-status="done">${icon("trash", 15)}清理已完成</button>` : ""}`;
   return `
@@ -1198,7 +1221,7 @@ function viewSettings() {
   const f = state.form;
   if (!f) return loadingBlock("正在加载设置…");
   const res = (state.settingsPayload && state.settingsPayload.resolved) || {};
-  const version = (state.dashboard && state.dashboard.version) || "1.1.8";
+  const version = (state.dashboard && state.dashboard.version) || "1.1.9";
   const rootsLocked = locked("media_roots");
   const roots = f.media_roots || [];
   const rootsHtml = roots.length
@@ -1314,12 +1337,30 @@ function sheetActionsHtml(t) {
   return `${btn("task-delete", "btn-ghost", "trash", "删除记录")}<span class="spacer"></span><button class="btn btn-primary" data-action="close-sheet">完成</button>`;
 }
 
+function sheetMetaValues(t) {
+  const now = Date.now() / 1000;
+  const elapsed = t.started_at ? (t.finished_at || now) - t.started_at : null;
+  return {
+    status: esc(statusInfo(t.status).label),
+    stage: esc(stageLabel(t.stage)),
+    language: esc(langLabel(t.source_language)),
+    duration: t.duration_seconds ? fmtClock(t.duration_seconds) : "—",
+    chunks: t.chunk_total ? `${t.chunks_done} / ${t.chunk_total}` : "—",
+    segments: t.segment_total ? `${t.segments_translated} / ${t.segment_total}` : "—",
+    priority: String(t.priority ?? 0),
+    elapsed: elapsed != null ? fmtDuration(elapsed) : "—",
+    created: fmtDateTime(t.created_at),
+    started: t.started_at ? fmtDateTime(t.started_at) : "—",
+    finished: t.finished_at ? fmtDateTime(t.finished_at) : "—",
+    work_dir: t.work_dir ? `<span class="mono" style="font-weight:400;font-size:11.5px">${esc(t.work_dir)}</span>` : "—",
+    output: t.output_path ? esc(t.output_path) : "—",
+    engine: t.engine ? esc(t.engine) : "—",
+  };
+}
+
 function sheetParts(t) {
   const info = statusInfo(t.status);
   const p = Math.round((t.progress || 0) * 100);
-  const now = Date.now() / 1000;
-  const elapsed = t.started_at ? (t.finished_at || now) - t.started_at : null;
-  const meta = (label, value, cls = "") => `<div class="meta-item ${cls}"><div class="meta-label">${label}</div><div class="meta-value ${cls === "full mono" ? "mono" : ""}">${value}</div></div>`;
   let notice = "";
   if (t.status === "failed" && t.error) notice = `<div class="error-box">${icon("alert", 16)}<span>${esc(t.error)}</span></div>`;
   else if (t.status === "failed") notice = `<div class="error-box">${icon("alert", 16)}<span>任务失败，暂无更多错误信息</span></div>`;
@@ -1330,11 +1371,13 @@ function sheetParts(t) {
     ? `<div><div class="task-progress"><div class="bar"><div class="bar-fill" style="width:${p}%"></div></div><span class="task-pct">${p}%</span></div><div class="task-msg" style="white-space:normal">${esc(t.message || "处理中…")}</div></div>`
     : "";
   const subtitle = subtitleSectionHtml(t);
+  const mv = sheetMetaValues(t);
+  const meta = (key, label, cls = "") => `<div class="meta-item ${cls}"><div class="meta-label">${label}</div><div class="meta-value ${cls.includes("mono") ? "mono" : ""}" data-meta="${key}">${mv[key]}</div></div>`;
   return {
     "head-icon": `<div class="row-icon tone-${info.tone}" data-part="head-icon">${icon(t.status === "done" ? "check" : "film", 18)}</div>`,
-    status: `<div class="row-between" data-part="status" style="gap:8px;flex-wrap:wrap">
+    status: `<div class="row-between" data-part="status" data-sig="${t.status}|${t.attempts || 0}" style="gap:8px;flex-wrap:wrap">
           <div class="row">${statusPill(t.status)}<span class="field-hint">${t.attempts ? `已尝试 ${t.attempts} 次` : "尚未开始"}</span></div>
-          <span class="field-hint">更新于 ${fmtRelative(t.updated_at)}</span>
+          <span class="field-hint" data-field="updated">更新于 ${fmtRelative(t.updated_at)}</span>
         </div>`,
     steps: `<div data-part="steps">${renderSteps(t.stage)}</div>`,
     progress: `<div data-part="progress"${running ? "" : " hidden"}>${progress}</div>`,
@@ -1342,20 +1385,20 @@ function sheetParts(t) {
     meta: `<div data-part="meta">
           <div class="sheet-section-title">任务信息</div>
           <div class="meta-grid">
-            ${meta("状态", esc(info.label))}
-            ${meta("当前阶段", esc(stageLabel(t.stage)))}
-            ${meta("识别语言", esc(langLabel(t.source_language)))}
-            ${meta("视频时长", t.duration_seconds ? fmtClock(t.duration_seconds) : "—")}
-            ${meta("音频分段", t.chunk_total ? `${t.chunks_done} / ${t.chunk_total}` : "—")}
-            ${meta("字幕条数", t.segment_total ? `${t.segments_translated} / ${t.segment_total}` : "—")}
-            ${meta("优先级", String(t.priority ?? 0))}
-            ${meta("耗时", elapsed != null ? fmtDuration(elapsed) : "—")}
-            ${meta("创建时间", fmtDateTime(t.created_at))}
-            ${meta("开始时间", t.started_at ? fmtDateTime(t.started_at) : "—")}
-            ${meta("完成时间", t.finished_at ? fmtDateTime(t.finished_at) : "—")}
-            ${meta("工作目录", t.work_dir ? `<span class="mono" style="font-weight:400;font-size:11.5px">${esc(t.work_dir)}</span>` : "—")}
-            ${meta("输出文件", t.output_path ? esc(t.output_path) : "—", "full")}
-            ${meta("使用引擎", t.engine ? esc(t.engine) : "—", "full mono")}
+            ${meta("status", "状态")}
+            ${meta("stage", "当前阶段")}
+            ${meta("language", "识别语言")}
+            ${meta("duration", "视频时长")}
+            ${meta("chunks", "音频分段")}
+            ${meta("segments", "字幕条数")}
+            ${meta("priority", "优先级")}
+            ${meta("elapsed", "耗时")}
+            ${meta("created", "创建时间")}
+            ${meta("started", "开始时间")}
+            ${meta("finished", "完成时间")}
+            ${meta("work_dir", "工作目录")}
+            ${meta("output", "输出文件", "full")}
+            ${meta("engine", "使用引擎", "full mono")}
           </div>
         </div>`,
     subtitle: `<div data-part="subtitle"${subtitle ? "" : " hidden"}>${subtitle}</div>`,
@@ -1364,6 +1407,28 @@ function sheetParts(t) {
 }
 
 const SHEET_PART_KEYS = ["head-icon", "status", "steps", "progress", "notice", "meta", "subtitle", "actions"];
+
+function replaceSheetPart(root, name, html) {
+  const el = root.querySelector(`[data-part="${name}"]`);
+  if (!el) return;
+  el.outerHTML = html;
+  const next = root.querySelector(`[data-part="${name}"]`);
+  if (next) next.__sbPartHtml = html;
+}
+
+function syncSheetMeta(root, t, init = false) {
+  const metaEl = root.querySelector('[data-part="meta"]');
+  if (!metaEl) return;
+  const values = sheetMetaValues(t);
+  for (const [key, html] of Object.entries(values)) {
+    const cell = metaEl.querySelector(`[data-meta="${key}"]`);
+    if (!cell) continue;
+    if (init) { cell.__sbMeta = html; continue; }
+    if (cell.__sbMeta === html) continue;
+    cell.__sbMeta = html;
+    cell.innerHTML = html;
+  }
+}
 
 function patchSheet(root, t, parts) {
   const partEl = (name) => root.querySelector(`[data-part="${name}"]`);
@@ -1379,13 +1444,25 @@ function patchSheet(root, t, parts) {
     const msg = oldProgress.querySelector(".task-msg");
     if (msg) msg.textContent = t.message || "处理中…";
   }
+  // 状态区仅在状态或尝试次数变化时重建，否则只更新“更新于”文字
+  const statusEl = partEl("status");
+  if (statusEl) {
+    const sig = `${t.status}|${t.attempts || 0}`;
+    if (statusEl.dataset.sig !== sig) {
+      replaceSheetPart(root, "status", parts.status);
+    } else {
+      const upd = statusEl.querySelector('[data-field="updated"]');
+      const text = `更新于 ${fmtRelative(t.updated_at)}`;
+      if (upd && upd.textContent !== text) upd.textContent = text;
+    }
+  }
+  syncSheetMeta(root, t);
   for (const name of SHEET_PART_KEYS) {
     if (live && name === "progress") continue;
+    if (name === "status" || name === "meta") continue;
     const el = partEl(name);
     if (!el || el.__sbPartHtml === parts[name]) continue;
-    el.outerHTML = parts[name];
-    const next = partEl(name);
-    if (next) next.__sbPartHtml = parts[name];
+    replaceSheetPart(root, name, parts[name]);
   }
 }
 
@@ -1435,6 +1512,7 @@ function renderSheet() {
       const el = root.querySelector(`[data-part="${name}"]`);
       if (el) el.__sbPartHtml = parts[name];
     }
+    syncSheetMeta(root, t, true);
   }
 
   const body = root.querySelector(".sheet-body");
@@ -1701,7 +1779,10 @@ async function loadTasks(silent = false) {
     t.items = data.items;
     t.total = data.total;
     t.counts = data.counts;
-    t.sig = JSON.stringify(data.items.map((i) => [i.id, i.status, i.stage, i.progress, i.attempts, i.priority, i.message, i.error, i.updated_at, i.chunks_done, i.chunks_total, i.segments_translated, i.segment_total]));
+    t.sig = JSON.stringify({
+      total: data.total,
+      items: data.items.map((i) => [i.id, i.status, i.attempts, i.priority, i.error, i.output_path, i.video_path]),
+    });
   } catch (err) {
     if (!silent) toast(err.message, "error");
   } finally {
@@ -1903,7 +1984,10 @@ async function tick(force = false) {
     } else if (name === "tasks") {
       await loadTasks(true);
       if (state.route.taskId) await refreshTaskDetail();
-      if (!isTyping()) renderViewIfChanged("tasks");
+      if (!isTyping()) {
+        renderViewIfChanged("tasks");
+        patchTaskListLive();
+      }
     } else if (name === "library") {
       await loadMedia(true);
       if (!isTyping()) renderViewIfChanged("library");
@@ -1998,6 +2082,29 @@ async function doTaskAction(id, kind) {
       },
     });
   }
+}
+
+function doRetryFailed() {
+  const failed = (state.tasks.counts && state.tasks.counts.failed) || (state.dashboard && state.dashboard.queue && state.dashboard.queue.failed) || 0;
+  if (!failed) return;
+  askConfirm({
+    title: "批量重试失败任务？",
+    message: `将把 ${failed} 个失败任务重新加入队列，已完成的音频分块与翻译检查点会保留。`,
+    okLabel: `重试 ${failed} 个`,
+    run: async () => {
+      try {
+        const res = await api("/api/tasks/retry-failed", { method: "POST", body: {} });
+        const skipped = res.skipped || 0;
+        const first = res.skipped_items && res.skipped_items[0];
+        const extra = skipped ? `，跳过 ${skipped} 个${first ? `（${first.reason}）` : ""}` : "";
+        if (res.queued > 0) toast(`已重新加入队列 ${res.queued} 个任务${extra}`, skipped ? "info" : "success", 4200);
+        else toast(`没有可重试的任务${extra}`, "info", 4200);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+      await refreshAfterChange();
+    },
+  });
 }
 
 function doClearTasks(status) {
@@ -2256,6 +2363,9 @@ async function handleAction(action, el, event) {
       break;
     case "clear-tasks":
       doClearTasks(el.dataset.status);
+      break;
+    case "retry-failed":
+      doRetryFailed();
       break;
     case "task-filter":
       if (state.tasks.status === el.dataset.status) break;

@@ -565,6 +565,41 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
             db.add_event(c.db_path, f"清理了 {removed} 条已结束任务记录", kind="queue")
         return {"ok": True, "removed": removed}
 
+    @app.post("/api/tasks/retry-failed")
+    def retry_failed_tasks(request: Request) -> dict[str, Any]:
+        c: AppContext = request.app.state.ctx
+        now = time.time()
+        settings = c.settings.load()
+        queued: list[int] = []
+        skipped: list[dict[str, Any]] = []
+        with db.session(c.db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE status = 'failed' ORDER BY id ASC"
+            ).fetchall()
+            for row in rows:
+                name = os.path.basename(row["video_path"])
+                if not os.path.isfile(row["video_path"]):
+                    skipped.append({"id": row["id"], "video_name": name, "reason": "源文件不存在"})
+                    continue
+                if is_excluded(row["video_path"], settings.exclude_patterns, settings.media_roots):
+                    skipped.append({"id": row["id"], "video_name": name, "reason": "已被排除规则忽略"})
+                    continue
+                conn.execute(
+                    "UPDATE tasks SET status = 'queued', stage = 'probe', error = '', message = '等待重试', "
+                    "progress = 0, attempts = 0, started_at = NULL, finished_at = NULL, cancel_requested = 0, "
+                    "next_run_at = 0, updated_at = ? WHERE id = ?",
+                    (now, row["id"]),
+                )
+                conn.execute(
+                    "UPDATE media SET status = 'tracked' WHERE path = ? AND status != 'has_zh'",
+                    (row["video_path"],),
+                )
+                queued.append(row["id"])
+        if queued:
+            db.add_event(c.db_path, f"批量重新加入队列：{len(queued)} 个失败任务", kind="queue")
+            c.notify_queue()
+        return {"ok": True, "queued": len(queued), "skipped": len(skipped), "skipped_items": skipped}
+
     @app.get("/api/tasks/{task_id}")
     def get_task(request: Request, task_id: int) -> dict[str, Any]:
         return _task_row(request.app.state.ctx.db_path, task_id)

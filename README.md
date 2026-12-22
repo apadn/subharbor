@@ -45,7 +45,7 @@
    已有离线镜像包时无需构建，直接导入后启动：
 
    ```bash
-   docker load -i subharbor-1.1.8-linux-amd64.tar
+   docker load -i subharbor-1.1.9-linux-amd64.tar
    docker compose up -d --no-build
    ```
 4. 打开 `http://NAS_IP:8080`，首次访问先注册管理员账号并登录；在「引擎」页下载 Whisper 模型（`small` 约 460 MB），然后到「媒体库」点「立即扫描」。
@@ -215,7 +215,7 @@ python -m venv .venv
 
 ## 验证范围与已知限制
 
-- 镜像 `ghcr.io/apadn/subharbor:1.1.8`（同 `:latest`，约 1.7 GB）在 Windows Docker Desktop（WSL2，linux/amd64）上构建并启动验证：健康检查与版本号正常；挂载本地 faster-whisper-small 模型运行 60 秒粤语对白视频，容器内完成「提取音频 → 分段 → VAD 分组识别 → 写 SRT」全流程（约 20 秒），生成 13 条中文字幕，时间轴与对白位置一致，识别语言为中文；抽取 30 秒合成视频时保留已解码的 21 秒音频并记录时长不足警告；无音轨视频任务按预期失败；失败任务行与详情面板均显示「重试」按钮，点击后重新入队且不跳转页面，详情面板运行状态切换无报错；登录、模型检测、排除规则、内嵌/外挂字幕、画面硬字幕等沿用 1.1.7 验证；离线包为 `dist/subharbor-1.1.8-linux-amd64.tar`（约 437 MB）。
+- 镜像 `ghcr.io/apadn/subharbor:1.1.9`（同 `:latest`，约 1.7 GB）：175 项自动化测试通过；无头浏览器配合模拟接口验证运行中进度刷新时详情面板与任务列表节点保持稳定并原地更新，运行转失败时就地切换错误提示与重试按钮，批量重试的确认、接口调用与结果提示正常；离线包为 `dist/subharbor-1.1.9-linux-amd64.tar`（约 437 MB）。
 - 翻译请求、状态探测与界面联调使用本地模拟 Ollama HTTP 服务验证；Whisper 使用真实 faster-whisper-small 权重在容器内跑通 60 秒对白完整流水线，未跑整部电影的全流程转写与翻译。
 - 镜像面向 `linux/amd64`，未在 ARM64 NAS 上验证。
 - 仅支持 CPU 推理，不启用 CUDA / OpenVINO。
