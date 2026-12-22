@@ -269,6 +269,8 @@ class TestExtractAudioRobustness:
         assert "-nostats" in cmd
         assert "-err_detect" in cmd and cmd[cmd.index("-err_detect") + 1] == "ignore_err"
         assert "+discardcorrupt" in cmd
+        # 坏帧或时间戳空洞必须补静音，否则后续字幕整体提前
+        assert "-af" in cmd and "aresample=async=1:first_pts=0" in cmd[cmd.index("-af") + 1]
         assert target.exists()
 
     def test_partial_audio_kept_when_ffmpeg_exits_nonzero(self, tmp_path, monkeypatch):

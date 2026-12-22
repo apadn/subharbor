@@ -322,7 +322,7 @@ function sidebarHtml() {
     return `<a class="side-item ${active ? "active" : ""}" href="${item.hash}" ${active ? 'aria-current="page"' : ""}>${icon(item.icon, 18)}<span class="side-item-label">${item.label}</span>${badge}</a>`;
   }).join("");
   const eng = sideEngineSummary();
-  const version = (state.dashboard && state.dashboard.version) || "1.1.10";
+  const version = (state.dashboard && state.dashboard.version) || "1.1.11";
   const user = state.auth.enabled && state.auth.authenticated ? state.auth.user : null;
   const account = user
     ? `<div class="side-account">
@@ -677,8 +677,9 @@ function viewTasks() {
   const seg = filters.map(([v, label]) => `<button class="seg-item ${t.status === v ? "active" : ""}" data-action="task-filter" data-status="${v}">${label}<span class="seg-count">${counts[v] ?? 0}</span></button>`).join("");
   const total = counts.all ?? t.total;
   const failedCount = counts.failed || 0;
+  const showRetryFailed = t.status === "failed" && failedCount > 0;
   const actions = `
-    ${failedCount > 0 ? `<button class="btn" data-action="retry-failed">${icon("retry", 15)}批量重试 (${failedCount})</button>` : ""}
+    ${showRetryFailed ? `<button class="btn" data-action="retry-failed">${icon("retry", 15)}批量重试 (${failedCount})</button>` : ""}
     <button class="btn ${paused ? "btn-primary" : ""}" data-action="toggle-queue" ${q ? "" : "disabled"}>${icon(paused ? "play" : "pause", 15)}${paused ? "恢复队列" : "暂停队列"}</button>
     ${(counts.done || 0) > 0 ? `<button class="btn btn-ghost" data-action="clear-tasks" data-status="done">${icon("trash", 15)}清理已完成</button>` : ""}`;
   return `
@@ -1231,7 +1232,7 @@ function viewSettings() {
   const f = state.form;
   if (!f) return loadingBlock("正在加载设置…");
   const res = (state.settingsPayload && state.settingsPayload.resolved) || {};
-  const version = (state.dashboard && state.dashboard.version) || "1.1.10";
+  const version = (state.dashboard && state.dashboard.version) || "1.1.11";
   const rootsLocked = locked("media_roots");
   const roots = f.media_roots || [];
   const rootsHtml = roots.length

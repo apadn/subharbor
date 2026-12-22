@@ -381,6 +381,8 @@ def extract_audio(
         "-fflags", "+discardcorrupt", "-err_detect", "ignore_err",
         "-i", str(video_path),
         "-vn", "-sn", "-dn",
+        # 音轨时间戳出现空洞或坏帧被丢弃时补静音，保证 WAV 时间轴与视频画面一致
+        "-af", "aresample=async=1:first_pts=0",
         "-ac", "1", "-ar", str(sample_rate), "-c:a", "pcm_s16le",
         "-f", "wav", str(tmp),
     ]
