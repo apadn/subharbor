@@ -19,12 +19,16 @@ from .base import AbortCheck, ProgressCallback, Transcriber, TranscribeResult, T
 log = logging.getLogger("subharbor.whisper")
 
 # 官方 CTranslate2 转换模型的体积参考（MB，int8 量化后大致占用）
-MODEL_DOWNLOAD_MB = {"tiny": 75, "base": 145, "small": 460, "medium": 1500, "large-v3": 3000}
+MODEL_DOWNLOAD_MB = {
+    "tiny": 75, "base": 145, "small": 460, "medium": 1500,
+    "large-v3": 3000, "sensevoice": 240,
+}
 MODEL_LABELS = {
     "tiny": "Tiny · 最快，约 75 MB",
     "base": "Base · 均衡，约 145 MB",
     "small": "Small · 推荐，约 460 MB",
     "medium": "Medium · 更准，约 1.5 GB",
+    "sensevoice": "SenseVoice · 粤语/中文专用，约 240 MB",
 }
 
 _MODEL_CACHE: dict[tuple, Any] = {}
@@ -251,6 +255,12 @@ def clear_model_cache() -> int:
     with _CACHE_LOCK:
         count = len(_MODEL_CACHE)
         _MODEL_CACHE.clear()
+    try:
+        from . import sensevoice
+
+        count += sensevoice.clear_model_cache()
+    except Exception:  # noqa: BLE001
+        pass
     return count
 
 
@@ -322,6 +332,15 @@ class WhisperEngine(Transcriber):
         model, lock = self._get_runtime()
         cfg = self.cfg
         language = None if cfg.language in ("", "auto") else cfg.language
+        yue_requested = (language or "").lower() == "yue"
+        if yue_requested:
+            # 只有 large-v3 系列的词表带 <|yue|>，旧模型回退到 zh（仍按粤语触发翻译）
+            try:
+                token_id = model.hf_tokenizer.token_to_id("<|yue|>")
+            except Exception:  # noqa: BLE001
+                token_id = None
+            if token_id is None:
+                language = "zh"
         with lock:
             if cfg.vad:
                 audio = _load_wav_pcm16(audio_path)
@@ -333,11 +352,17 @@ class WhisperEngine(Transcriber):
                     except ImportError:
                         pass
                     else:
-                        return self._transcribe_with_vad(
+                        result = self._transcribe_with_vad(
                             model, audio, language, on_progress, abort_check,
                             get_speech_timestamps, VadOptions, SpeechTimestampsMap,
                         )
-            return self._transcribe_direct(model, audio_path, language, on_progress, abort_check)
+                        if yue_requested:
+                            result.language = "yue"
+                        return result
+            result = self._transcribe_direct(model, audio_path, language, on_progress, abort_check)
+            if yue_requested:
+                result.language = "yue"
+            return result
 
     def _transcribe_with_vad(
         self,
@@ -499,6 +524,10 @@ class WhisperEngine(Transcriber):
 
 
 def whisper_status(settings: Settings, data_dir: str) -> dict[str, Any]:
+    from .sensevoice import is_sensevoice_model, sensevoice_status
+
+    if is_sensevoice_model(settings.whisper_model):
+        return sensevoice_status(settings, data_dir)
     cfg = config_from_settings(settings, data_dir)
     local_dir = resolve_local_model(cfg)
     present = local_dir is not None or bool(_model_marker_files(cfg))
@@ -522,6 +551,10 @@ def whisper_status(settings: Settings, data_dir: str) -> dict[str, Any]:
 
 def prepare_whisper(settings: Settings, data_dir: str) -> dict[str, Any]:
     """加载（必要时下载）Whisper 模型。可能耗时较长，调用方放到线程里执行。"""
+    from .sensevoice import is_sensevoice_model, prepare_sensevoice
+
+    if is_sensevoice_model(settings.whisper_model):
+        return prepare_sensevoice(settings, data_dir)
     cfg = config_from_settings(settings, data_dir)
     engine = WhisperEngine(cfg)
     started = time.monotonic()

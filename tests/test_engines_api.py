@@ -201,6 +201,15 @@ def test_manual_model_dir_under_download_root_is_detected(tmp_path):
     assert resolve_local_model(make_cfg(tmp_path, model="Systran/faster-whisper-small")) == manual
 
 
+def test_whisper_yue_falls_back_to_zh_for_old_model(tmp_path, fake_whisper):
+    from app.engines.base import TranscribeResult
+    cfg = make_cfg(tmp_path, language="yue", vad=False)
+    engine = WhisperEngine(cfg)
+    result = engine.transcribe("chunk.wav")
+    assert fake_whisper.transcribe_kwargs[0]["language"] == "zh"
+    assert result.language == "yue"
+
+
 def test_engine_loads_resolved_manual_dir(tmp_path, fake_whisper):
     cfg = make_cfg(tmp_path, model="small")
     manual = tmp_path / "models" / "faster-whisper-small"

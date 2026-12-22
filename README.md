@@ -1,12 +1,13 @@
 # SubHarbor
 
-面向低性能 NAS 的本地 AI 字幕补全服务：自动扫描电影与剧集目录，发现缺少中文字幕的视频后，在 CPU 上用量化 Whisper 识别语音，再调用 Ollama 或 llama.cpp 上的量化小模型翻译，并在视频旁写入同名 SRT。全程本地运行，不依赖独立显卡与云端 API。
+面向低性能 NAS 的本地 AI 字幕补全服务：自动扫描电影与剧集目录，发现缺少中文字幕的视频后，在 CPU 上用 faster-whisper 或 SenseVoice 识别语音，再调用 Ollama 或 llama.cpp 上的量化小模型翻译，并在视频旁写入同名 SRT。全程本地运行，不依赖独立显卡与云端 API。
 
 ## 功能
 
 - **增量扫描**：启动时、定时（默认 30 分钟）或手动扫描媒体目录；按文件大小与修改时间识别新增/变化文件，忽略隐藏目录、`@eaDir`、`#recycle` 等 NAS 系统目录以及自定义排除规则。
 - **中文字幕检测**：查找视频同目录及 `Subs` / `Subtitles` 等字幕子目录中的外挂字幕（文件名与视频名不区分大小写），识别 `zh` / `chs` / `chi` / `zh-CN` / `简体` 等语言标签；无标签时读取字幕内容按中文字符占比判断，支持 SRT / ASS / SSA / VTT 及 UTF-8、GB18030、Big5、UTF-16 编码。同时通过 ffmpeg 识别 MKV / MP4 等容器内嵌的中文字幕轨道（语言标签、轨道标题，或抽取未标注语言文本轨道前段判断内容）；对没有字幕轨的视频，先用语音活动检测定位对白片段并在这些片段与画面下部区域抽帧做 OCR，画面已有中文硬字幕（排除日文假名台词）时跳过转写与翻译。
-- **低资源语音识别**：faster-whisper（CTranslate2 `int8` 量化），纯 CPU 推理；音频按时长分段（默认 600 秒）并逐段落盘检查点。开启 VAD 时先对过轻的段落做自动增益，再按语音段分组（间隙不超过 2.5 秒、拼接不超过 27 秒）分别识别，时间戳映射回原音频时间轴，避免跨长静音拼出超长字幕或时间飘移。
+- **低资源语音识别**：faster-whisper（CTranslate2 `int8` 量化）与 SenseVoice Small（ONNX `int8`，粤语/中文专用）两种引擎，纯 CPU 推理；音频按时长分段（默认 600 秒）并逐段落盘检查点。开启 VAD 时先对过轻的段落做自动增益，再按语音段分组分别识别，时间戳映射回原音频时间轴，避免跨长静音拼出超长字幕或时间飘移。SenseVoice 对粤语和普通话混合对白同样有效，60 秒音频在 2 线程 CPU 上约数秒完成。
+- **粤语 / 双语对白**：识别语言选「粤语」（或使用 SenseVoice 自动检测）时，粤语对白会连同粤语用字、同音误字一起交给本地翻译模型整理为规范书面中文；同一部片只要任一分段或任一句出现粤语，整部任务都会进入翻译，粤语/普通话混合对白统一输出通顺的简体或繁体书面语字幕（不再把粤语误当普通中文跳过翻译）。
 - **本地翻译**：Ollama 原生接口或 llama.cpp 的 OpenAI 兼容接口；填入服务地址后自动检测本地模型并可选择填入；按条数与字符数分批，输出行数不符时自动对半拆分重试；译文写入 SQLite 缓存，重复台词不重复请求。
 - **访问验证**：密码登录默认开启，首次访问注册管理员账号，登录后可在设置页添加成员、修改密码或关闭登录验证。
 - **任务队列**：并发上限 1–4、优先级、暂停/恢复、取消、失败退避重试，失败任务可直接点「重试」重新入队；服务重启后自动恢复运行中任务并从检查点续跑。
@@ -17,8 +18,8 @@
 1. 扫描媒体目录；已有中文字幕（外挂或内嵌）的视频记为 `has_zh`，缺失的进入队列（关闭「自动生成字幕」时只记录不排队）。任务开始前再检测画面硬字幕，命中则记为 `has_zh` 并跳过。
 
 2. ffmpeg 解析媒体信息并抽取 16 kHz 单声道 WAV；抽取过程按已处理时长上报进度，超过 180 秒没有任何进展会中止任务并提示原因；片源音轨局部损坏时跳过坏包，保留已成功解码的音频继续后续流程。
-3. 按 `chunk_seconds` 切分音频，逐块用 Whisper 转写，每块结果写入 `chunks/transcript_XXXX.json`；开启 VAD 时按 10 秒分块自动增益、按语音段分组识别并映射回原时间轴。
-4. 合并字幕文本，按 `translator_batch_size` / `translator_batch_chars` 分批送本地模型翻译，每批写入 `translate/batch_XXXX.json`；原始语音为中文且目标为 `简体中文` 时跳过翻译，直接使用识别文本。
+3. 按 `chunk_seconds` 切分音频，逐块用所选引擎（Whisper 或 SenseVoice）转写，每块结果写入 `chunks/transcript_XXXX.json`；开启 VAD 时按 10 秒分块自动增益、按语音段分组识别并映射回原时间轴。SenseVoice 对白按约 8 秒语音段输出字幕行。
+4. 合并字幕文本，按 `translator_batch_size` / `translator_batch_chars` 分批送本地模型翻译，每批写入 `translate/batch_XXXX.json`；原始语音为普通话且目标为 `简体中文` 时跳过翻译，直接使用识别文本；粤语（含粤语/普通话混合）始终进入翻译，并在提示中要求把粤语口语整理为规范书面语。
 5. 汇总写出 SRT 到视频同目录：`<视频同名><output_suffix>`，默认 `电影.mkv` → `电影.zh.srt`。
 
 ## 排除规则
@@ -45,10 +46,10 @@
    已有离线镜像包时无需构建，直接导入后启动：
 
    ```bash
-   docker load -i subharbor-1.1.9-linux-amd64.tar
+   docker load -i subharbor-1.1.10-linux-amd64.tar
    docker compose up -d --no-build
    ```
-4. 打开 `http://NAS_IP:8080`，首次访问先注册管理员账号并登录；在「引擎」页下载 Whisper 模型（`small` 约 460 MB），然后到「媒体库」点「立即扫描」。
+4. 打开 `http://NAS_IP:8080`，首次访问先注册管理员账号并登录；在「引擎」页选择并下载语音识别模型（普通话/英语选 `Small` 约 460 MB；粤语/粤语普通话混合对白选 `SenseVoice` 约 240 MB，识别语言选「粤语」或「自动检测」），然后到「媒体库」点「立即扫描」。
 
 ## 翻译服务
 
@@ -77,9 +78,9 @@ llama-server -m qwen2.5-1.5b-instruct-q4_k_m.gguf \
 
 推荐使用指令微调的小参数模型：Qwen2.5 1.5B Instruct（约 1–1.5 GB 内存）或 Qwen2.5 0.5B Instruct（约 0.5–0.8 GB 内存）。qwen3 系列默认开启思考模式，输出包含推理过程，不符合逐行编号的字幕翻译格式，不建议直接使用；如确需使用，请确认服务端已关闭思考模式并先点「测试翻译」验证输出格式。
 
-## Whisper 模型
+## 语音识别模型
 
-- 在线下载：在「引擎」页点击「下载并加载模型」，模型缓存到 `<数据目录>/models/whisper`（容器内为 `/data/models/whisper`）。国内网络可设置环境变量 `HF_ENDPOINT=https://hf-mirror.com`。
+- 在线下载：在「引擎」页点击「下载并加载模型」，模型缓存到 `<数据目录>/models/whisper`（容器内为 `/data/models/whisper`）。国内网络可设置环境变量 `HF_ENDPOINT=https://hf-mirror.com`。SenseVoice 会依次尝试 `HF_ENDPOINT`、`hf-mirror.com`、`huggingface.co` 下载 `model.int8.onnx` 与 `tokens.txt`，已存在的文件不会重复下载。
 - 手动下载：`https://hf-mirror.com/Systran/faster-whisper-small` 或 `https://huggingface.co/Systran/faster-whisper-small`（其他规模把末尾 `small` 换成 `tiny` / `base` / `medium`）；「引擎」页的未下载提示里也带当前模型的这两个链接。
 - 离线部署：把上面仓库的全部文件放到 `/data/models/whisper/faster-whisper-small`（即宿主机数据目录下的 `models/whisper/faster-whisper-small`，其他规模把目录名里的 `small` 换成对应值，包含 `model.bin`、`config.json`、`tokenizer.json`、`vocabulary.txt`），刷新页面即自动识别，无需设置环境变量；目录和文件需对容器运行用户可读（默认 UID/GID 10001，可用 `PUID` / `PGID` 指定，启动时会把数据目录归属改为该 ID）。也可以把 `whisper_model`（或 `SUBHARBOR_WHISPER_MODEL`）设为任意包含 `model.bin` 的目录路径。
 
@@ -89,6 +90,11 @@ llama-server -m qwen2.5-1.5b-instruct-q4_k_m.gguf \
 | `base` | 145 MB | 内存受限，普通话对白 |
 | `small` | 460 MB | 推荐，准确率与内存均衡 |
 | `medium` | 1.5 GB | CPU 较强、对准确率要求高 |
+| `sensevoice` | 240 MB | **粤语 / 粤语普通话混合对白首选**，中文识别快且准（SenseVoice Small ONNX int8） |
+
+- SenseVoice 手动下载：`https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17` 或 `https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17`，只需把 `model.int8.onnx` 与 `tokens.txt` 放到 `/data/models/whisper/sensevoice/`；「引擎」页未下载提示里也带这个链接。
+- 粤语设置建议：模型选 `SenseVoice`，识别语言选「粤语」（含粤语/普通话混合）或「自动检测」。仅当检测到普通话且目标为简体中文时跳过翻译；粤语对白会先由翻译模型还原为规范书面中文，不会直接输出充满同音误字的粤语转写。
+- 旧款 Whisper 模型没有粤语语言 token：若选「粤语」+ `small`/`medium`，会自动回退到 `zh` 识别但仍按粤语触发翻译；准确度不如 SenseVoice，建议粤语片使用 SenseVoice。
 
 ## 环境变量
 
@@ -105,8 +111,9 @@ llama-server -m qwen2.5-1.5b-instruct-q4_k_m.gguf \
 | `SUBHARBOR_SCAN_ON_STARTUP` | `true` | 服务启动后扫描一次 |
 | `SUBHARBOR_SCAN_INTERVAL_MINUTES` | `30` | 定时扫描间隔，`0` 关闭 |
 | `SUBHARBOR_MIN_FILE_SIZE_MB` | `1` | 小于该大小的视频跳过 |
+| `SUBHARBOR_WHISPER_LANGUAGE` | `auto` | `auto` / `zh` / `yue` / `en` / `ja` / `ko` / `fr` / `de` / `es` / `ru`；粤语片建议 `yue` |
 | `SUBHARBOR_BILINGUAL` | `false` | 双语字幕（原文 + 译文） |
-| `SUBHARBOR_WHISPER_MODEL` | `small` | `tiny` / `base` / `small` / `medium`，或本地模型目录 |
+| `SUBHARBOR_WHISPER_MODEL` | `small` | `tiny` / `base` / `small` / `medium` / `sensevoice`，或本地模型目录 |
 | `SUBHARBOR_WHISPER_COMPUTE_TYPE` | `int8` | `int8` / `int8_float32` / `float32` |
 | `SUBHARBOR_WHISPER_CPU_THREADS` | `2` | 推理线程数，建议不超过物理核心数的一半 |
 | `SUBHARBOR_WHISPER_BEAM_SIZE` | `1` | 束搜索宽度，越大越慢 |
@@ -215,8 +222,8 @@ python -m venv .venv
 
 ## 验证范围与已知限制
 
-- 镜像 `ghcr.io/apadn/subharbor:1.1.9`（同 `:latest`，约 1.7 GB）：175 项自动化测试通过；无头浏览器配合模拟接口验证运行中进度刷新时详情面板与任务列表节点保持稳定并原地更新，运行转失败时就地切换错误提示与重试按钮，批量重试的确认、接口调用与结果提示正常；离线包为 `dist/subharbor-1.1.9-linux-amd64.tar`（约 437 MB）。
-- 翻译请求、状态探测与界面联调使用本地模拟 Ollama HTTP 服务验证；Whisper 使用真实 faster-whisper-small 权重在容器内跑通 60 秒对白完整流水线，未跑整部电影的全流程转写与翻译。
+- 镜像 `ghcr.io/apadn/subharbor:1.1.10`（同 `:latest`，约 1.8 GB）：184 项自动化测试通过；容器内实测 SenseVoice 自动下载模型（约 27 秒）并处理 60 秒对白完整流水线，粤语片段（《火龙对决》150 秒）从 Whisper small 的大量同音错字变为可读粤语转写（约 6 秒），随后经模拟翻译服务确认粤语提示词送达、翻译结果写入 SRT；混合语言测试确认任一分段为粤语时整部任务都会翻译。离线包为 `dist/subharbor-1.1.10-linux-amd64.tar`。
+- 翻译请求、状态探测与界面联调使用本地模拟 Ollama / llama.cpp HTTP 服务验证；Whisper 使用真实 faster-whisper-small 权重、SenseVoice 使用真实 ONNX 权重在容器内跑通对白完整流水线，未接真实大模型翻译整部电影。
 - 镜像面向 `linux/amd64`，未在 ARM64 NAS 上验证。
 - 仅支持 CPU 推理，不启用 CUDA / OpenVINO。
 - 密码登录、注册、改密与模型自动检测已在真实服务上完成浏览器走查（桌面 + 移动端，Ollama 与 llama.cpp 检测走本地模拟服务），见 `docs/screenshots/auth-*.png`、`engine-0*.png`。

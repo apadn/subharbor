@@ -70,12 +70,13 @@ const STAGES = [
 const WHISPER_CHOICES = [
   { value: "tiny", name: "Tiny", desc: "约 75 MB · 最快" },
   { value: "base", name: "Base", desc: "约 145 MB · 轻量" },
-  { value: "small", name: "Small", desc: "约 460 MB · 推荐", rec: true },
+  { value: "small", name: "Small", desc: "约 460 MB · 通用推荐", rec: true },
   { value: "medium", name: "Medium", desc: "约 1.5 GB · 更准" },
+  { value: "sensevoice", name: "SenseVoice", desc: "约 240 MB · 粤语/中文专用，快且准" },
 ];
 
 const LANG_LABELS = {
-  auto: "自动检测", zh: "中文", en: "英语", ja: "日语", ko: "韩语",
+  auto: "自动检测", zh: "中文（普通话）", yue: "粤语", en: "英语", ja: "日语", ko: "韩语",
   fr: "法语", de: "德语", es: "西班牙语", ru: "俄语",
 };
 
@@ -321,7 +322,7 @@ function sidebarHtml() {
     return `<a class="side-item ${active ? "active" : ""}" href="${item.hash}" ${active ? 'aria-current="page"' : ""}>${icon(item.icon, 18)}<span class="side-item-label">${item.label}</span>${badge}</a>`;
   }).join("");
   const eng = sideEngineSummary();
-  const version = (state.dashboard && state.dashboard.version) || "1.1.9";
+  const version = (state.dashboard && state.dashboard.version) || "1.1.10";
   const user = state.auth.enabled && state.auth.authenticated ? state.auth.user : null;
   const account = user
     ? `<div class="side-account">
@@ -1042,6 +1043,11 @@ function whisperRepoId(model) {
 }
 
 function whisperDownloadLinks(model, modelDir) {
+  if (String(model || "").toLowerCase() === "sensevoice") {
+    const repo = "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17";
+    const base = `${modelDir.replace(/\/+$/, "")}/sensevoice`;
+    return `<span class="download-links">手动下载：<a href="https://hf-mirror.com/${repo}" target="_blank" rel="noopener noreferrer">hf-mirror.com/${repo}</a> · <a href="https://huggingface.co/${repo}" target="_blank" rel="noopener noreferrer">huggingface.co/${repo}</a><br>把仓库里的 <code>model.int8.onnx</code> 与 <code>tokens.txt</code> 放到 <code>${esc(base)}</code>，刷新页面即可识别并加载。</span>`;
+  }
   const repo = whisperRepoId(model);
   if (!repo) return "";
   const safe = esc(repo);
@@ -1074,7 +1080,11 @@ function viewEngine() {
       whisperNote = `<div class="engine-note">${icon("info", 16)}<div><b>模型 ${esc(w.model)} 已下载，尚未加载到内存。</b> 开始处理任务时会自动加载。<br><span class="field-hint">模型目录：<code>${esc(modelDir)}</code></span></div></div>`;
       whisperAction = `<button class="btn btn-sm btn-tinted" data-action="prepare-whisper" ${preparing ? "disabled" : ""}>${preparing ? '<span class="spinner"></span>正在加载…' : icon("bolt", 14) + "立即加载"}</button>`;
     } else {
-      whisperNote = `<div class="engine-note warn">${icon("alert", 16)}<div><b>模型 ${esc(w.model)} 尚未下载。</b> 首次加载会从 Hugging Face 下载 CTranslate2 量化模型${w.approx_download_mb ? `（约 ${w.approx_download_mb} MB）` : ""}到 <code>${esc(modelDir)}</code>，之后即可完全离线运行。${w.local_only ? " 当前已开启「仅使用本地模型」，请先手动放置模型文件或暂时关闭该选项。" : ""}${w.detail ? `<br><span class="field-hint">${esc(w.detail)}</span>` : ""}${whisperDownloadLinks(w.model, modelDir)}</div></div>`;
+      const isSense = String(w.model || "").toLowerCase() === "sensevoice";
+      const noteDesc = isSense
+        ? `首次准备会从 hf-mirror / Hugging Face 下载 SenseVoice ONNX 模型${w.approx_download_mb ? `（约 ${w.approx_download_mb} MB）` : ""}到 <code>${esc(modelDir)}/sensevoice</code>，之后即可完全离线运行。`
+        : `首次加载会从 Hugging Face 下载 CTranslate2 量化模型${w.approx_download_mb ? `（约 ${w.approx_download_mb} MB）` : ""}到 <code>${esc(modelDir)}</code>，之后即可完全离线运行。`;
+      whisperNote = `<div class="engine-note warn">${icon("alert", 16)}<div><b>模型 ${esc(w.model)} 尚未下载。</b> ${noteDesc}${w.local_only ? " 当前已开启「仅使用本地模型」，请先手动放置模型文件或暂时关闭该选项。" : ""}${w.detail ? `<br><span class="field-hint">${esc(w.detail)}</span>` : ""}${whisperDownloadLinks(w.model, modelDir)}</div></div>`;
       whisperAction = `<button class="btn btn-sm btn-primary" data-action="prepare-whisper" ${preparing ? "disabled" : ""}>${preparing ? '<span class="spinner"></span>正在下载并加载…' : icon("download", 14) + "下载并加载模型"}</button>`;
     }
   }
@@ -1091,7 +1101,7 @@ function viewEngine() {
   const whisperCard = `<section class="card form-card">
     <div class="engine-head">
       <div class="engine-icon tone-blue">${icon("waveform", 24)}</div>
-      <div class="engine-title-wrap"><div class="engine-title">Whisper 语音识别</div><div class="engine-sub">faster-whisper · CTranslate2 int8 量化 · 纯 CPU 推理</div></div>
+      <div class="engine-title-wrap"><div class="engine-title">语音识别</div><div class="engine-sub">faster-whisper · SenseVoice · int8 量化 · 纯 CPU 推理</div></div>
       <div class="row">${whisperStatusPill(w)}</div>
     </div>
     ${w ? whisperNote : ""}
@@ -1099,7 +1109,7 @@ function viewEngine() {
     <div class="form-block">
       <div class="row-between" style="margin-bottom:8px"><div class="field-label">模型规模 ${locked("whisper_model") ? `<span class="locked-tag">${icon("info", 12)}由环境变量锁定</span>` : ""}</div>${whisperAction}</div>
       <div class="choice-grid">${choices}</div>
-      <div class="field-hint" style="margin-top:8px">Small 在准确率与内存占用之间最均衡；内存紧张的 NAS 可先用 Base 或 Tiny。</div>
+      <div class="field-hint" style="margin-top:8px">普通话/英语等通用场景选 Small；<b>粤语/粤语普通话混合对白请选 SenseVoice，识别语言选「粤语」（或「自动检测」）</b>，会自动整理并翻译成规范书面中文（需配置翻译引擎）。内存紧张的 NAS 可先用 Base 或 Tiny。</div>
       <div class="form-grid" style="margin-top:16px">
         <div class="field"><label class="field-label" for="sel-compute">计算精度</label><select id="sel-compute" class="field-input" data-setting="whisper_compute_type" ${dis("whisper_compute_type")}>${computeTypes.map(([v, l]) => `<option value="${v}" ${f.whisper_compute_type === v ? "selected" : ""}>${l}</option>`).join("")}</select></div>
         <div class="field"><div class="field-label">CPU 线程数 ${locked("whisper_cpu_threads") ? '<span class="locked-tag">已锁定</span>' : ""}</div><div class="row-between"><span class="field-hint">建议不超过物理核心数的一半</span>${stepper("whisper_cpu_threads", 1, 32)}</div></div>
@@ -1221,7 +1231,7 @@ function viewSettings() {
   const f = state.form;
   if (!f) return loadingBlock("正在加载设置…");
   const res = (state.settingsPayload && state.settingsPayload.resolved) || {};
-  const version = (state.dashboard && state.dashboard.version) || "1.1.9";
+  const version = (state.dashboard && state.dashboard.version) || "1.1.10";
   const rootsLocked = locked("media_roots");
   const roots = f.media_roots || [];
   const rootsHtml = roots.length

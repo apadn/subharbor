@@ -218,3 +218,18 @@ def find_video_chinese_subtitle(video_path: str, settings: Settings) -> tuple[st
 
 def list_zh_subtitle_for_video(video_path: str, settings: Settings) -> tuple[str, str] | None:
     return find_video_chinese_subtitle(video_path, settings)
+
+
+# 粤语特有高频字，用来判断中文转写里是否夹带粤语对白（含粤语/普通话混合片）
+_CANTONESE_CHARS = set("嘅唔咗佢哋啲喺嚟嘢咁咩嗰冇睇搵揸踎㗎啱乜攞嗌畀")
+
+
+def cantonese_char_count(text: str) -> int:
+    return sum(1 for ch in str(text or "") if ch in _CANTONESE_CHARS)
+
+
+def looks_like_cantonese(text: str) -> bool:
+    count = cantonese_char_count(text)
+    if count >= 3:
+        return True
+    return count >= 2 and len(str(text or "")) <= 40

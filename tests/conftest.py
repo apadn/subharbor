@@ -85,7 +85,8 @@ class FakeTranscriber:
             on_progress(1.0, "")
         if abort_check is not None:
             abort_check()
-        return TranscribeResult(segments=segments, language=self.state.language, language_probability=0.99)
+        language = self.state.chunk_languages.get(chunk_idx, self.state.language)
+        return TranscribeResult(segments=segments, language=language, language_probability=0.99)
 
 
 class FakeTranslator:
@@ -95,6 +96,7 @@ class FakeTranslator:
 
     def translate(self, texts, *, target: str, hint: str = ""):
         self.state.translate_calls.append(list(texts))
+        self.state.translate_hints.append(hint)
         if self.state.translator_hook is not None:
             self.state.translator_hook(texts)
         return [f"[{target}] {t}" for t in texts]
@@ -106,6 +108,7 @@ class FakeState:
     language: str = "en"
     default_duration: float = 150.0
     durations: dict[str, float] = field(default_factory=dict)
+    chunk_languages: dict[int, str] = field(default_factory=dict)
     no_audio_names: set[str] = field(default_factory=set)
     corrupt_names: set[str] = field(default_factory=set)
     embedded_zh_names: set[str] = field(default_factory=set)
@@ -113,6 +116,7 @@ class FakeState:
     hard_probe_calls: list[str] = field(default_factory=list)
     transcribe_calls: list[str] = field(default_factory=list)
     translate_calls: list[list[str]] = field(default_factory=list)
+    translate_hints: list[str] = field(default_factory=list)
     probe_calls: list[str] = field(default_factory=list)
     extract_calls: list[str] = field(default_factory=list)
     extract_hook: Callable[[str, Callable[[], str | None] | None], None] | None = None

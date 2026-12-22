@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field, field_validator
 from .exclusions import normalize_rule
 
 APP_NAME = "SubHarbor"
-VERSION = "1.1.9"
+VERSION = "1.1.10"
 
 ENV_PREFIX = "SUBHARBOR_"
 DATA_DIR_ENV = "SUBHARBOR_DATA_DIR"
@@ -23,11 +23,12 @@ DEFAULT_VIDEO_EXTENSIONS = [
     ".flv", ".webm", ".mpg", ".mpeg", ".rmvb",
 ]
 DEFAULT_SUBTITLE_EXTENSIONS = [".srt", ".ass", ".ssa", ".vtt"]
-WHISPER_MODELS = ["tiny", "base", "small", "medium"]
+WHISPER_MODELS = ["tiny", "base", "small", "medium", "sensevoice"]
 WHISPER_COMPUTE_TYPES = ["int8", "int8_float32", "float32"]
 WHISPER_LANGUAGES = [
     {"value": "auto", "label": "自动检测"},
-    {"value": "zh", "label": "中文"},
+    {"value": "zh", "label": "中文（普通话）"},
+    {"value": "yue", "label": "粤语（含粤语/普通话混合，译为书面中文）"},
     {"value": "en", "label": "英语"},
     {"value": "ja", "label": "日语"},
     {"value": "ko", "label": "韩语"},

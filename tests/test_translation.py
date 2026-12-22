@@ -85,6 +85,8 @@ class TestBatchesAndPrompts:
         assert key != translation_cache_key(base.model_copy(update={"translate_target": "繁体中文"}), "hello")
         assert key != translation_cache_key(base.model_copy(update={"translate_hint": "风格幽默"}), "hello")
         assert key != translation_cache_key(base, "hello!")
+        # 粤语追加提示词后缓存键必须与原提示区分
+        assert key != translation_cache_key(base, "hello", "粤语口语转书面语")
 
 
 class _MockLLMHandler(BaseHTTPRequestHandler):

@@ -600,6 +600,43 @@ class TestApiAndQueue:
         content = (env.media / "movies" / "chinese-source.zh.srt").read_text(encoding="utf-8")
         assert "line 0-0" in content and "[简体中文]" not in content
 
+    def test_cantonese_source_is_translated_with_dialect_hint(self, env: Env, client):
+        env.fake.language = "yue"
+        add_video(env, "canto-source.mkv")
+        scan(client)
+        task = find_task(client, "canto-source.mkv")
+        done = wait_task(client, task["id"], ("done",), timeout=10)
+        assert done["source_language"] == "yue"
+        assert env.fake.translate_calls, "粤语识别的结果必须经过翻译/书面语整理"
+        assert env.fake.translate_hints and "粤语" in env.fake.translate_hints[0]
+        assert "书面语" in env.fake.translate_hints[0]
+        content = (env.media / "movies" / "canto-source.zh.srt").read_text(encoding="utf-8")
+        assert "[简体中文] line 0-0" in content
+
+    def test_mixed_cantonese_mandarin_chunks_translate_whole_movie(self, env: Env, client):
+        # 三个 60 秒分块：首块普通话、中间块粤语、末块普通话，整体必须走粤语翻译
+        env.fake.language = "zh"
+        env.fake.chunk_languages = {1: "yue"}
+        add_video(env, "mixed-lang.mkv")
+        scan(client)
+        task = find_task(client, "mixed-lang.mkv")
+        done = wait_task(client, task["id"], ("done",), timeout=12)
+        assert done["source_language"] == "yue"
+        assert done["message"] == "已完成 · 6 条字幕"
+        assert env.fake.translate_calls, "混合片只要出现粤语就必须翻译"
+        assert all("粤语" in h for h in env.fake.translate_hints)
+        content = (env.media / "movies" / "mixed-lang.zh.srt").read_text(encoding="utf-8")
+        assert "[简体中文] line 0-0" in content and "[简体中文] line 2-0" in content
+
+    def test_cantonese_target_traditional_still_translates(self, env: Env, client):
+        env.ctx.settings.save({"translate_target": "繁体中文"})
+        env.fake.language = "yue"
+        add_video(env, "canto-trad.mkv")
+        scan(client)
+        task = find_task(client, "canto-trad.mkv")
+        wait_task(client, task["id"], ("done",), timeout=10)
+        assert env.fake.translate_calls and "粤语" in env.fake.translate_hints[0]
+
     def test_pipeline_skips_when_hard_chinese_subtitle_detected(self, env: Env, client):
         env.ctx.settings.save({"hard_subtitle_detect": True})
         client.post("/api/queue/pause")

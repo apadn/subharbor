@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 from . import audio, db, hard_subtitle
 from .exclusions import is_excluded
 from .engines import TranslationFormatError, TranslatorError, build_transcriber, build_translator
-from .languages import find_video_chinese_subtitle, subtitle_file_is_chinese
+from .languages import find_video_chinese_subtitle, looks_like_cantonese, subtitle_file_is_chinese
 from .subtitle import Segment, build_srt, clean_line
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -107,12 +107,30 @@ def make_batches(texts: list[str], batch_size: int, batch_chars: int) -> list[li
     return batches
 
 
-def translation_cache_key(settings, text: str) -> str:
+def is_cantonese_language(language: str) -> bool:
+    return (language or "").strip().lower().startswith(("yue", "cantonese"))
+
+
+def effective_translate_hint(settings, language: str) -> str:
+    """翻译提示词：粤语对白追加口语转书面语/纠错要求。"""
+    hint = (settings.translate_hint or "").strip()
+    if not is_cantonese_language(language):
+        return hint
+    target = settings.translate_target
+    extra = (
+        "源台词是粤语口语的语音识别结果，可能夹带粤语用字（唔、嘅、咗、喺、佢、哋、啲等）"
+        f"和同音误字。请结合上下文推断原意，译为通顺地道的{target}书面语字幕，"
+        "不要保留粤语口语用字或拼音；人名、地名前后保持一致。"
+    )
+    return f"{hint}；{extra}" if hint else extra
+
+
+def translation_cache_key(settings, text: str, hint: str | None = None) -> str:
     raw = "\x1f".join([
         settings.translator_backend,
         settings.translator_model.strip(),
         settings.translate_target,
-        settings.translate_hint.strip(),
+        settings.translate_hint.strip() if hint is None else hint,
         text,
     ])
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
@@ -198,8 +216,10 @@ class RunControl:
 
 # --------------------------------------------------------------------------- pipeline
 def _skip_translate_for_chinese_source(settings, language: str) -> bool:
-    """原始语音已是中文且目标为简体中文时无需再翻译。"""
+    """原始语音已是普通话且目标为简体中文时无需再翻译；粤语需转成规范书面语。"""
     lang = (language or "").strip().lower()
+    if is_cantonese_language(lang):
+        return False
     return lang.startswith("zh") and settings.translate_target == "简体中文"
 
 
@@ -376,13 +396,19 @@ class SubtitlePipeline:
                 start = round(max(0.0, float(seg.start) + offset), 3)
                 end = round(max(start + 0.05, float(seg.end) + offset), 3)
                 segs.append({"start": start, "end": end, "text": text})
+            # 粤语/普通话混合片：任一份分块出现粤语就整体按粤语处理，确保进入翻译
+            chunk_language = "yue" if (
+                is_cantonese_language(result.language)
+                or looks_like_cantonese("".join(seg["text"] for seg in segs))
+            ) else str(result.language or "")
             atomic_write_json(result_path, {
-                "chunk": idx, "offset": offset, "language": result.language,
+                "chunk": idx, "offset": offset, "language": chunk_language,
                 "language_probability": round(float(result.language_probability or 0.0), 4),
                 "segments": segs,
             })
-            if result.language and not state["language"]:
-                state["language"] = result.language
+            if chunk_language:
+                if not state["language"] or is_cantonese_language(chunk_language):
+                    state["language"] = chunk_language
             done = idx + 1
             self._update(
                 task_id, stage="transcribe",
@@ -395,17 +421,25 @@ class SubtitlePipeline:
         control.check()
         segments: list[dict[str, Any]] = []
         first_language = ""
+        cantonese_chunks = False
         for idx in range(chunk_total):
             data = read_json(chunks_dir / f"transcript_{idx:04d}.json")
             if not isinstance(data, dict):
                 raise TransientError(f"第 {idx + 1} 段识别结果缺失，准备重试")
-            if data.get("language") and not first_language:
-                first_language = str(data["language"])
+            chunk_lang = str(data.get("language") or "")
+            if chunk_lang and not first_language:
+                first_language = chunk_lang
+            chunk_texts: list[str] = []
             for item in data.get("segments", []):
                 text = clean_line(item.get("text", ""))
                 if text:
                     segments.append({"start": float(item["start"]), "end": float(item["end"]), "text": text})
-        if first_language:
+                    chunk_texts.append(text)
+            if is_cantonese_language(chunk_lang) or looks_like_cantonese("".join(chunk_texts)):
+                cantonese_chunks = True
+        if cantonese_chunks:
+            state["language"] = "yue"
+        elif first_language:
             state["language"] = first_language
         if not segments:
             raise PermanentError("未识别到可用语音，未生成字幕")
@@ -430,7 +464,9 @@ class SubtitlePipeline:
         elif _skip_translate_for_chinese_source(settings, state["language"]):
             self._update(task_id, stage="translate", progress=0.90, segments_translated=n, message="识别语言为中文，跳过翻译")
         else:
-            translations = self._translate_all(task, settings, control, work_dir, segments)
+            translations = self._translate_all(
+                task, settings, control, work_dir, segments, state["language"]
+            )
 
         # ---------------- 6. 写入 SRT ----------------
         control.check()
@@ -447,7 +483,10 @@ class SubtitlePipeline:
         if not settings.keep_temp_files:
             shutil.rmtree(work_dir, ignore_errors=True)
 
-        engine = f"faster-whisper:{settings.whisper_model}:{settings.whisper_compute_type}"
+        if str(settings.whisper_model).strip().lower() in {"sensevoice", "sensevoice-small"}:
+            engine = "sensevoice:small:int8"
+        else:
+            engine = f"faster-whisper:{settings.whisper_model}:{settings.whisper_compute_type}"
         if settings.translator_backend != "none":
             engine += f"+{settings.translator_backend}:{settings.translator_model}"
         finished = time.time()
@@ -494,12 +533,14 @@ class SubtitlePipeline:
     # --------------------------------------------------------------- translate
     def _translate_all(
         self, task: dict[str, Any], settings, control: RunControl, work_dir: Path,
-        segments: list[dict[str, Any]],
+        segments: list[dict[str, Any]], language: str = "",
     ) -> list[str]:
         task_id = int(task["id"])
         texts = [s["text"] for s in segments]
         n = len(texts)
-        keys = [translation_cache_key(settings, t) for t in texts]
+        hint = effective_translate_hint(settings, language)
+        cantonese = is_cantonese_language(language)
+        keys = [translation_cache_key(settings, t, hint) for t in texts]
         cache = self._cache_get_many(keys)
         translate_dir = work_dir / "translate"
         translate_dir.mkdir(parents=True, exist_ok=True)
@@ -537,7 +578,7 @@ class SubtitlePipeline:
                 if translator is None:
                     translator = build_translator(settings)
                 outputs = _translate_split(
-                    translator, texts, needed, settings.translate_target, settings.translate_hint
+                    translator, texts, needed, settings.translate_target, hint
                 )
                 new_items: list[tuple[str, str, str]] = []
                 for i, translated in zip(needed, outputs):
@@ -563,9 +604,10 @@ class SubtitlePipeline:
             if is_last or now - last_ui >= 0.5:
                 last_ui = now
                 overall = 0.62 + 0.33 * (done_count / n)
+                label = "粤语译为书面语" if cantonese else "翻译"
                 self._update(
                     task_id, stage="translate", progress=round(overall, 4),
-                    segments_translated=done_count, message=f"翻译 · {done_count}/{n} 条",
+                    segments_translated=done_count, message=f"{label} · {done_count}/{n} 条",
                 )
 
         result: list[str] = []
